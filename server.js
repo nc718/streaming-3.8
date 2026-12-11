@@ -19,7 +19,7 @@ const GROQ_API_KEY = String(process.env.GROQ_API_KEY || '').trim();
 const GROQ_SEARCH_MODEL = String(process.env.GROQ_SEARCH_MODEL || 'openai/gpt-oss-120b').trim();
 const MUSIC_MAX_SECONDS = Math.max(60, Number(process.env.MUSIC_MAX_MIN) || 10) * 60;
 const BARGE_IN_RMS = Number(process.env.BARGE_IN_RMS) || 800;
-const BARGE_IN_FRAMES = Math.max(1, Number(process.env.BARGE_IN_FRAMES) || 3);
+const BARGE_IN_FRAMES = Math.max(1, Number(process.env.BARGE_IN_FRAMES) || 8);
 const PBX_AUDIO_FRAME_BYTES = 320;
 const PBX_AUDIO_FRAME_MS = 20;
 const PBX_AUDIO_BYTES_PER_SECOND = 8000 * 2;
@@ -134,6 +134,7 @@ wss.on('connection', ws => {
   let droppingAssistantAudio = false;
   let aiSpeaking = false;
   let loudFrames = 0;
+  let maxCallerRmsSinceLog = 0;
   const pbxAudioQueue = [];
   let pbxAudioQueueOffset = 0;
   let pbxAudioQueueBytes = 0;
@@ -161,6 +162,19 @@ wss.on('connection', ws => {
       playback.source?.destroy();
       playback.child?.kill();
     }
+    console.log(
+      call.callId,
+      'music playback ended:',
+      result.status || result.error || 'unknown',
+      'YouTube source bytes:',
+      playback.sourceBytes || 0,
+      'decoded PCM bytes:',
+      playback.decodedBytes || 0,
+      'PBX audio bytes sent:',
+      playback.pbxBytesSent || 0,
+      'queued bytes remaining:',
+      pbxAudioQueueBytes
+    );
     playback.resolve(result);
   };
 
@@ -258,6 +272,12 @@ wss.on('connection', ws => {
       }
     }
     ws.send(frame, { binary: true });
+    if (musicPlayback) {
+      musicPlayback.pbxBytesSent += frame.length;
+      if (musicPlayback.pbxBytesSent === frame.length) {
+        console.log(call.callId, 'first music audio frame sent to PBX:', frame.length, 'bytes');
+      }
+    }
     pbxWsBufferedPeakBytes = Math.max(pbxWsBufferedPeakBytes, ws.bufferedAmount);
     resumeMusicDecoder();
   };
@@ -311,12 +331,22 @@ wss.on('connection', ws => {
         source: null,
         child: null,
         started: false,
-        title: 'המוזיקה שביקשת'
+        title: 'המוזיקה שביקשת',
+        sourceBytes: 0,
+        decodedBytes: 0,
+        pbxBytesSent: 0
       };
       musicPlayback = playback;
     });
 
     try {
+      console.log(
+        call.callId,
+        'music playback settings: barge-in RMS threshold:',
+        BARGE_IN_RMS,
+        'required consecutive frames:',
+        BARGE_IN_FRAMES
+      );
       let songs = await YOUTUBE.search(searchQuery, {
         type: SearchType.Song,
         music: true,
@@ -352,12 +382,21 @@ wss.on('connection', ws => {
         '-i', 'pipe:0', '-vn', '-t', String(MUSIC_MAX_SECONDS),
         '-f', 's16le', '-acodec', 'pcm_s16le', '-ar', '8000', '-ac', '1',
         'pipe:1'
-      ], { stdio: ['pipe', 'pipe', 'ignore'] });
+      ], { stdio: ['pipe', 'pipe', 'pipe'] });
       playback.child = child;
       playback.started = true;
+      let decoderError = '';
+      child.stderr.setEncoding('utf8');
+      child.stderr.on('data', chunk => {
+        decoderError = `${decoderError}${chunk}`.slice(-2000);
+      });
 
       let carry = Buffer.alloc(0);
       child.stdout.on('data', chunk => {
+        playback.decodedBytes += chunk.length;
+        if (playback.decodedBytes === chunk.length) {
+          console.log(call.callId, 'first decoded music audio received:', chunk.length, 'bytes');
+        }
         const data = carry.length ? Buffer.concat([carry, chunk]) : chunk;
         const evenLength = data.length - (data.length % 2);
         if (evenLength) enqueuePbxAudio(data.subarray(0, evenLength));
@@ -379,8 +418,20 @@ wss.on('connection', ws => {
         sendPBX({ type: 'clear' });
       });
 
-      child.on('close', code => {
+      child.on('close', (code, signal) => {
         if (playback.finished) return;
+        console.log(
+          call.callId,
+          'music decoder closed; exit code:',
+          code,
+          'signal:',
+          signal || 'none',
+          'source bytes:',
+          playback.sourceBytes,
+          'decoded PCM bytes:',
+          playback.decodedBytes,
+          decoderError ? `FFmpeg: ${decoderError.trim()}` : ''
+        );
         if (code !== 0) {
           finishMusicPlayback(playback, { error: 'פענוח השיר נכשל.' }, {
             clearAudio: true,
@@ -412,15 +463,29 @@ wss.on('connection', ws => {
       });
       playback.source.on('error', error => {
         if (playback.finished) return;
-        console.error(call.callId, 'YouTube audio stream failed:', error.message);
+        console.error(
+          call.callId,
+          'YouTube audio stream failed after bytes:',
+          playback.sourceBytes,
+          error.message
+        );
         finishMusicPlayback(playback, { error: 'הורדת השיר נכשלה.' }, {
           clearAudio: true,
           terminate: true
         });
         sendPBX({ type: 'clear' });
       });
+      playback.source.on('data', chunk => {
+        playback.sourceBytes += chunk.length;
+        if (playback.sourceBytes === chunk.length) {
+          console.log(call.callId, 'first YouTube audio data received:', chunk.length, 'bytes');
+        }
+      });
+      playback.source.on('end', () => {
+        console.log(call.callId, 'YouTube audio stream ended; bytes:', playback.sourceBytes);
+      });
       playback.source.pipe(child.stdin);
-      console.log(call.callId, 'starting YouTube music playback:', title);
+      console.log(call.callId, 'selected YouTube track; audio stream requested:', title);
     } catch (error) {
       if (!playback.finished) {
         console.error(call.callId, 'YouTube music playback failed:', error.message);
@@ -659,6 +724,7 @@ wss.on('connection', ws => {
       const audio = Buffer.isBuffer(data) ? data : Buffer.from(data);
       if (audio.length < 2) return;
       const rms = pcmRms(audio);
+      maxCallerRmsSinceLog = Math.max(maxCallerRmsSinceLog, rms);
       callerAudioFrames++;
       if (callerAudioFrames === 1 || callerAudioFrames % 250 === 0) {
         console.log(
@@ -669,14 +735,28 @@ wss.on('connection', ws => {
           audio.length,
           'RMS:',
           Math.round(rms),
+          'max RMS in interval:',
+          Math.round(maxCallerRmsSinceLog),
           'sent to Gemini:',
           geminiReady
         );
+        maxCallerRmsSinceLog = 0;
       }
 
       if (aiSpeaking || musicPlayback) {
         loudFrames = rms >= BARGE_IN_RMS ? loudFrames + 1 : 0;
         if (loudFrames >= BARGE_IN_FRAMES) {
+          console.warn(
+            call.callId,
+            'barge-in threshold reached; RMS:',
+            Math.round(rms),
+            'threshold:',
+            BARGE_IN_RMS,
+            'consecutive frames:',
+            loudFrames,
+            'music active:',
+            !!musicPlayback
+          );
           sendClear('caller speech detected');
           loudFrames = 0;
         }
