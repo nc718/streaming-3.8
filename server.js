@@ -4,11 +4,15 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import WebSocket, { WebSocketServer } from 'ws';
-import { Quality, SearchType, Ytdl } from '@distube/ytdl-core';
+import { Client, Quality, SearchType, Ytdl } from '@distube/ytdl-core';
 
 const require = createRequire(import.meta.url);
 const FFMPEG_PATH = process.env.FFMPEG_PATH || require('ffmpeg-static');
-const YOUTUBE = new Ytdl({ lang: 'he', country: 'IL' });
+const YOUTUBE = new Ytdl({
+  lang: 'he',
+  country: 'IL',
+  clients: [Client.VisionOS]
+});
 const PORT = Number(process.env.PORT) || 3000;
 const GEMINI_API_KEY = String(process.env.GEMINI_API_KEY || '').trim();
 const STREAM_SECRET = String(process.env.STREAM_SECRET || '').trim();
@@ -19,7 +23,7 @@ const GROQ_API_KEY = String(process.env.GROQ_API_KEY || '').trim();
 const GROQ_SEARCH_MODEL = String(process.env.GROQ_SEARCH_MODEL || 'openai/gpt-oss-120b').trim();
 const MUSIC_MAX_SECONDS = Math.max(60, Number(process.env.MUSIC_MAX_MIN) || 10) * 60;
 const BARGE_IN_RMS = Number(process.env.BARGE_IN_RMS) || 800;
-const BARGE_IN_FRAMES = Math.max(1, Number(process.env.BARGE_IN_FRAMES) || 8);
+const BARGE_IN_FRAMES = Math.max(1, Number(process.env.BARGE_IN_FRAMES) || 3);
 const PBX_AUDIO_FRAME_BYTES = 320;
 const PBX_AUDIO_FRAME_MS = 20;
 const PBX_AUDIO_BYTES_PER_SECOND = 8000 * 2;
@@ -463,11 +467,22 @@ wss.on('connection', ws => {
       });
       playback.source.on('error', error => {
         if (playback.finished) return;
+        const attempts = Array.isArray(error.attempts)
+          ? error.attempts.map(({ client, step, code, reason }) =>
+            `${client}/${step}: ${code} (${reason})`
+          ).join('; ')
+          : '';
         console.error(
           call.callId,
           'YouTube audio stream failed after bytes:',
           playback.sourceBytes,
-          error.message
+          'code:',
+          error.code || 'unknown',
+          error.message,
+          'attempts:',
+          attempts || 'not provided',
+          'cause:',
+          error.cause?.message || 'not provided'
         );
         finishMusicPlayback(playback, { error: 'הורדת השיר נכשלה.' }, {
           clearAudio: true,
