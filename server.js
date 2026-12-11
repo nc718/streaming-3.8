@@ -1,8 +1,13 @@
 import express from 'express';
 import http from 'node:http';
 import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { Readable } from 'node:stream';
 import WebSocket, { WebSocketServer } from 'ws';
 
+const require = createRequire(import.meta.url);
+const FFMPEG_PATH = process.env.FFMPEG_PATH || require('ffmpeg-static');
 const PORT = Number(process.env.PORT) || 3000;
 const GEMINI_API_KEY = String(process.env.GEMINI_API_KEY || '').trim();
 const STREAM_SECRET = String(process.env.STREAM_SECRET || '').trim();
@@ -11,6 +16,8 @@ const GEMINI_VOICE = String(process.env.GEMINI_VOICE || 'Sadaltager').trim();
 const SYSTEM_INSTRUCTION = String(process.env.SYSTEM_INSTRUCTION || 'אתה עוזר קולי בעברית לשיחות טלפון. דבר בעברית טבעית, ובצורה מכובדת, אם נדרש להאריך בתשובה אל תימנע מלעשות זאת.').trim();
 const GROQ_API_KEY = String(process.env.GROQ_API_KEY || '').trim();
 const GROQ_SEARCH_MODEL = String(process.env.GROQ_SEARCH_MODEL || 'openai/gpt-oss-120b').trim();
+const JAMENDO_CLIENT_ID = String(process.env.JAMENDO_CLIENT_ID || '').trim();
+const JAMENDO_BASE = String(process.env.JAMENDO_BASE || 'https://api.jamendo.com/v3.0').replace(/\/+$/, '');
 const BARGE_IN_RMS = Number(process.env.BARGE_IN_RMS) || 800;
 const BARGE_IN_FRAMES = Math.max(1, Number(process.env.BARGE_IN_FRAMES) || 3);
 const PBX_AUDIO_FRAME_BYTES = 320;
@@ -29,6 +36,22 @@ const SEARCH_TOOL = {
         query: {
           type: 'STRING',
           description: 'שאילתת חיפוש תמציתית וברורה בעברית או באנגלית, לפי הצורך.'
+        }
+      },
+      required: ['query']
+    }
+  }]
+};
+const PLAY_MUSIC_TOOL = {
+  functionDeclarations: [{
+    name: 'play_music',
+    description: 'חפש שיר בקטלוג המוזיקה של Jamendo והשמע אותו מיד למתקשר. הפעל רק כאשר המשתמש מבקש במפורש לנגן או להשמיע שיר. בחר את התוצאה המתאימה ביותר לשם השיר, לאמן או לסגנון שביקש.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        query: {
+          type: 'STRING',
+          description: 'שם השיר, האמן או סגנון המוזיקה שהמשתמש ביקש.'
         }
       },
       required: ['query']
@@ -76,7 +99,8 @@ app.get('/', (_req, res) => res.type('text/plain').send('ok'));
 app.get('/health', (_req, res) => res.status(200).json({
   ok: true,
   geminiConfigured: !!GEMINI_API_KEY,
-  webSearchConfigured: !!GROQ_API_KEY
+  webSearchConfigured: !!GROQ_API_KEY,
+  musicPlaybackConfigured: !!JAMENDO_CLIENT_ID && !!FFMPEG_PATH
 }));
 
 const server = http.createServer(app);
@@ -114,6 +138,49 @@ wss.on('connection', ws => {
   let pbxAudioQueueBytes = 0;
   let pbxAudioQueuePeakBytes = 0;
   let pbxPlaybackTimer = null;
+  let musicPlayback = null;
+
+  const finishMusicPlayback = (playback, result, options = {}) => {
+    if (playback.finished) return;
+    playback.finished = true;
+    if (musicPlayback === playback) musicPlayback = null;
+    if (options.clearAudio) {
+      pbxAudioQueue.length = 0;
+      pbxAudioQueueOffset = 0;
+      pbxAudioQueueBytes = 0;
+      pbxAudioQueuePeakBytes = 0;
+      aiSpeaking = false;
+      if (pbxPlaybackTimer) {
+        clearInterval(pbxPlaybackTimer);
+        pbxPlaybackTimer = null;
+      }
+    }
+    if (options.terminate) {
+      playback.controller.abort();
+      playback.source?.destroy();
+      playback.child?.kill();
+    }
+    playback.resolve(result);
+  };
+
+  const stopMusic = reason => {
+    if (!musicPlayback) return;
+    finishMusicPlayback(musicPlayback, {
+      status: 'interrupted',
+      title: musicPlayback.title,
+      reason
+    }, { terminate: true });
+  };
+
+  const resumeMusicDecoder = () => {
+    if (
+      musicPlayback?.outputPaused &&
+      pbxAudioQueueBytes < PBX_AUDIO_BYTES_PER_SECOND
+    ) {
+      musicPlayback.outputPaused = false;
+      musicPlayback.child.stdout.resume();
+    }
+  };
 
   const closeGemini = () => {
     if (gemini && gemini.readyState === WebSocket.OPEN) gemini.close();
@@ -126,8 +193,9 @@ wss.on('connection', ws => {
   };
 
   const sendClear = reason => {
-    const hadPlayback = aiSpeaking || pbxAudioQueueBytes > 0;
+    const hadPlayback = aiSpeaking || pbxAudioQueueBytes > 0 || !!musicPlayback;
     if (!hadPlayback) return;
+    stopMusic(reason);
     aiSpeaking = false;
     pbxAudioQueue.length = 0;
     pbxAudioQueueOffset = 0;
@@ -162,6 +230,12 @@ wss.on('connection', ws => {
       );
       pbxAudioQueuePeakBytes = 0;
       pbxWsBufferedPeakBytes = 0;
+      if (musicPlayback?.processClosed) {
+        finishMusicPlayback(musicPlayback, {
+          status: 'finished',
+          title: musicPlayback.title
+        });
+      }
       return;
     }
 
@@ -184,6 +258,7 @@ wss.on('connection', ws => {
     }
     ws.send(frame, { binary: true });
     pbxWsBufferedPeakBytes = Math.max(pbxWsBufferedPeakBytes, ws.bufferedAmount);
+    resumeMusicDecoder();
   };
 
   let pbxAudioFlushPending = false;
@@ -214,6 +289,130 @@ wss.on('connection', ws => {
     pbxAudioFlushPending = false;
     aiSpeaking = true;
     if (!pbxPlaybackTimer) pbxPlaybackTimer = setInterval(pumpPbxAudio, PBX_AUDIO_FRAME_MS);
+  };
+
+  const playMusic = async query => {
+    if (!JAMENDO_CLIENT_ID || !FFMPEG_PATH) {
+      throw new Error('השמעת מוזיקה אינה מוגדרת. יש להגדיר JAMENDO_CLIENT_ID.');
+    }
+
+    const searchQuery = String(query || '').trim().slice(0, 200);
+    if (!searchQuery) throw new Error('לא התקבלה בקשת חיפוש שיר.');
+
+    const searchUrl = new URL(`${JAMENDO_BASE}/tracks/`);
+    searchUrl.searchParams.set('client_id', JAMENDO_CLIENT_ID);
+    searchUrl.searchParams.set('format', 'json');
+    searchUrl.searchParams.set('limit', '5');
+    searchUrl.searchParams.set('audioformat', 'mp32');
+    searchUrl.searchParams.set('search', searchQuery);
+
+    const searchResponse = await fetch(searchUrl, {
+      signal: AbortSignal.timeout(20000)
+    });
+    const searchResult = await searchResponse.json().catch(() => null);
+    if (!searchResponse.ok || searchResult?.headers?.status !== 'success') {
+      throw new Error(`חיפוש השירים נכשל (HTTP ${searchResponse.status}).`);
+    }
+
+    const track = (searchResult.results || []).find(item =>
+      item?.audio && /^https:\/\//i.test(String(item.audio))
+    );
+    if (!track) throw new Error('לא נמצא שיר מתאים להשמעה בקטלוג המוזיקה.');
+
+    const title = [track.name, track.artist_name].filter(Boolean).join(' - ').slice(0, 160);
+    const controller = new AbortController();
+    const audioTimeout = setTimeout(() => controller.abort(), 30000);
+    let audioResponse;
+    try {
+      audioResponse = await fetch(track.audio, { signal: controller.signal });
+    } finally {
+      clearTimeout(audioTimeout);
+    }
+    if (!audioResponse.ok || !audioResponse.body) {
+      throw new Error(`לא ניתן להוריד את השיר (HTTP ${audioResponse.status}).`);
+    }
+
+    if (musicPlayback) sendClear('replacing current music playback');
+    const child = spawn(FFMPEG_PATH, [
+      '-nostdin', '-hide_banner', '-loglevel', 'error',
+      '-i', 'pipe:0', '-vn',
+      '-f', 's16le', '-acodec', 'pcm_s16le', '-ar', '8000', '-ac', '1',
+      'pipe:1'
+    ], { stdio: ['pipe', 'pipe', 'ignore'] });
+
+    const playbackResult = new Promise(resolve => {
+      const playback = {
+        child,
+        controller,
+        finished: false,
+        outputPaused: false,
+        processClosed: false,
+        resolve,
+        source: null,
+        title
+      };
+      musicPlayback = playback;
+
+      let carry = Buffer.alloc(0);
+      child.stdout.on('data', chunk => {
+        const data = carry.length ? Buffer.concat([carry, chunk]) : chunk;
+        const evenLength = data.length - (data.length % 2);
+        if (evenLength) enqueuePbxAudio(data.subarray(0, evenLength));
+        carry = evenLength < data.length ? data.subarray(evenLength) : Buffer.alloc(0);
+
+        if (pbxAudioQueueBytes >= PBX_AUDIO_BYTES_PER_SECOND * 2) {
+          playback.outputPaused = true;
+          child.stdout.pause();
+        }
+      });
+
+      child.on('error', error => {
+        if (playback.finished) return;
+        console.error(call.callId, 'music decoder failed:', error.message);
+        finishMusicPlayback(playback, { error: 'ממיר האודיו לא הצליח להפעיל את השיר.' }, {
+          clearAudio: true,
+          terminate: true
+        });
+        sendPBX({ type: 'clear' });
+      });
+
+      child.on('close', code => {
+        if (playback.finished) return;
+        if (code !== 0) {
+          finishMusicPlayback(playback, { error: 'פענוח השיר נכשל.' }, {
+            clearAudio: true,
+            terminate: true
+          });
+          sendPBX({ type: 'clear' });
+          return;
+        }
+        playback.processClosed = true;
+        if (pbxAudioQueueBytes === 0) {
+          finishMusicPlayback(playback, { status: 'finished', title });
+        }
+      });
+
+      child.stdin.on('error', error => {
+        if (!playback.finished) {
+          console.error(call.callId, 'music input failed:', error.message);
+        }
+      });
+
+      playback.source = Readable.fromWeb(audioResponse.body);
+      playback.source.on('error', error => {
+        if (playback.finished) return;
+        console.error(call.callId, 'music download stream failed:', error.message);
+        finishMusicPlayback(playback, { error: 'הורדת השיר נכשלה.' }, {
+          clearAudio: true,
+          terminate: true
+        });
+        sendPBX({ type: 'clear' });
+      });
+      playback.source.pipe(child.stdin);
+    });
+
+    console.log(call.callId, 'starting Jamendo music playback:', title);
+    return playbackResult;
   };
 
   const sendAudioToGemini = audio => {
@@ -267,23 +466,28 @@ wss.on('connection', ws => {
   const handleGeminiToolCalls = async toolCall => {
     const calls = toolCall?.functionCalls || [];
     for (const functionCall of calls) {
-      if (functionCall.name !== 'search_web') {
-        console.error(call.callId, 'Gemini requested an unsupported tool:', functionCall.name);
-        continue;
-      }
-
       let response;
       try {
         const query = typeof functionCall.args?.query === 'string'
           ? functionCall.args.query.trim()
           : '';
-        if (!query || query.length > 1000) {
-          throw new Error('שאילתת החיפוש ריקה או ארוכה מדי.');
+        if (functionCall.name === 'search_web') {
+          if (!query || query.length > 1000) {
+            throw new Error('שאילתת החיפוש ריקה או ארוכה מדי.');
+          }
+          console.log(call.callId, 'Gemini requested web search');
+          response = { results: await searchWebWithGroq(query) };
+        } else if (functionCall.name === 'play_music') {
+          if (!query || query.length > 200) {
+            throw new Error('בקשת השיר ריקה או ארוכה מדי.');
+          }
+          console.log(call.callId, 'Gemini requested music playback');
+          response = await playMusic(query);
+        } else {
+          throw new Error(`Gemini requested an unsupported tool: ${functionCall.name}`);
         }
-        console.log(call.callId, 'Gemini requested web search');
-        response = { results: await searchWebWithGroq(query) };
       } catch (error) {
-        console.error(call.callId, 'web search failed:', error.message);
+        console.error(call.callId, 'Gemini tool failed:', error.message);
         response = { error: error.message };
       }
 
@@ -326,10 +530,10 @@ wss.on('connection', ws => {
           },
           systemInstruction: {
             parts: [{
-              text: `${SYSTEM_INSTRUCTION}\n\nכאשר המשתמש מבקש חיפוש באינטרנט או מידע עדכני, השתמש בכלי search_web במקום להמציא תשובה. לאחר קבלת התוצאות, נסח למשתמש תשובה קולית טבעית בעברית. אם החיפוש נכשל, הסבר זאת בקצרה ואל תציג תוצאות שלא התקבלו.`
+              text: `${SYSTEM_INSTRUCTION}\n\nכאשר המשתמש מבקש חיפוש באינטרנט או מידע עדכני, השתמש בכלי search_web במקום להמציא תשובה. לאחר קבלת התוצאות, נסח למשתמש תשובה קולית טבעית בעברית. אם החיפוש נכשל, הסבר זאת בקצרה ואל תציג תוצאות שלא התקבלו.${JAMENDO_CLIENT_ID && FFMPEG_PATH ? '\n\nכאשר המשתמש מבקש במפורש לנגן שיר או מוזיקה, השתמש בכלי play_music. השרת יבחר את התוצאה המתאימה ביותר בקטלוג Jamendo וישמיע אותה ישירות בטלפון. אל תדבר מעל המוזיקה; לאחר סיום ההשמעה אשר בקצרה שהשיר הסתיים. אם המתקשר מתחיל לדבר, ההשמעה נעצרת והשיחה ממשיכה.' : ''}`
             }]
           },
-          tools: [SEARCH_TOOL]
+          tools: [SEARCH_TOOL, ...(JAMENDO_CLIENT_ID && FFMPEG_PATH ? [PLAY_MUSIC_TOOL] : [])]
         }
       }));
     });
@@ -374,7 +578,7 @@ wss.on('connection', ws => {
 
       const parts = serverContent?.modelTurn?.parts || [];
       for (const part of parts) {
-        if (droppingAssistantAudio) continue;
+        if (droppingAssistantAudio || musicPlayback) continue;
         const inline = part.inlineData || part.inline_data;
         const base64 = inline?.data;
         if (!base64) continue;
@@ -451,7 +655,7 @@ wss.on('connection', ws => {
         );
       }
 
-      if (aiSpeaking) {
+      if (aiSpeaking || musicPlayback) {
         loudFrames = rms >= BARGE_IN_RMS ? loudFrames + 1 : 0;
         if (loudFrames >= BARGE_IN_FRAMES) {
           sendClear('caller speech detected');
@@ -494,6 +698,7 @@ wss.on('connection', ws => {
       case 'hangup':
         console.log(call.callId, 'PBX hangup received');
         call.closing = true;
+        stopMusic('call ended');
         closeGemini();
         if (ws.readyState === WebSocket.OPEN) ws.close();
         break;
@@ -507,6 +712,7 @@ wss.on('connection', ws => {
     call.closing = true;
     const durationMs = call.startedAt ? Date.now() - call.startedAt : 0;
     console.log(call.callId, 'PBX websocket closed', code, reason.toString(), 'duration ms:', durationMs);
+    stopMusic('call ended');
     closeGemini();
   });
 
