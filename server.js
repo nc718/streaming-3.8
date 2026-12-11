@@ -313,11 +313,14 @@ wss.on('connection', ws => {
 
     const terms = searchQuery.match(/[\p{L}\p{N}]+/gu)?.slice(0, 8) || [];
     if (!terms.length) throw new Error('לא נמצאו מילות חיפוש תקינות בבקשת השיר.');
-    const phrase = terms.map(term => `"${term.replace(/[\\"]/g, '\\$&')}"`).join(' AND ');
+    const fields = ['title', 'creator', 'subject'];
+    const phrase = terms
+      .map(term => `(${fields.map(field => `${field}:"${term.replace(/[\\"]/g, '\\$&')}"`).join(' OR ')})`)
+      .join(' AND ');
     const searchUrl = new URL('https://archive.org/advancedsearch.php');
     searchUrl.searchParams.set(
       'q',
-      `mediatype:audio AND (title:(${phrase}) OR creator:(${phrase}) OR subject:(${phrase}))`
+      `mediatype:audio AND ${phrase}`
     );
     for (const field of ['identifier', 'title', 'creator', 'licenseurl']) {
       searchUrl.searchParams.append('fl[]', field);
