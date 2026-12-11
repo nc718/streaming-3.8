@@ -6,9 +6,11 @@ import WebSocket, { WebSocketServer } from 'ws';
 const PORT = Number(process.env.PORT) || 3000;
 const GEMINI_API_KEY = String(process.env.GEMINI_API_KEY || '').trim();
 const STREAM_SECRET = String(process.env.STREAM_SECRET || '').trim();
-const GEMINI_LIVE_MODEL = String(process.env.GEMINI_LIVE_MODEL || 'gemini-4-live').trim();
+const GEMINI_LIVE_MODEL = String(process.env.GEMINI_LIVE_MODEL || 'gemini-3.8-live').trim();
 const GEMINI_VOICE = String(process.env.GEMINI_VOICE || 'Sadaltager').trim();
 const SYSTEM_INSTRUCTION = String(process.env.SYSTEM_INSTRUCTION || 'אתה עוזר קולי בעברית לשיחות טלפון. דבר בעברית טבעית, ובצורה מכובדת, אם נדרש להאריך בתשובה אל תימנע מלעשות זאת.').trim();
+const GROQ_API_KEY = String(process.env.GROQ_API_KEY || '').trim();
+const GROQ_SEARCH_MODEL = String(process.env.GROQ_SEARCH_MODEL || 'openai/gpt-oss-120b').trim();
 const BARGE_IN_RMS = Number(process.env.BARGE_IN_RMS) || 800;
 const BARGE_IN_FRAMES = Math.max(1, Number(process.env.BARGE_IN_FRAMES) || 3);
 const PBX_AUDIO_FRAME_BYTES = 320;
@@ -17,6 +19,22 @@ const PBX_AUDIO_BYTES_PER_SECOND = 8000 * 2;
 const MAX_PBX_AUDIO_QUEUE_SECONDS = 30;
 const MAX_PBX_AUDIO_QUEUE_BYTES = MAX_PBX_AUDIO_QUEUE_SECONDS * PBX_AUDIO_BYTES_PER_SECOND;
 const OPENING_GREETING = 'שלום, איך אוכל לעזור לך היום?';
+const SEARCH_TOOL = {
+  functionDeclarations: [{
+    name: 'search_web',
+    description: 'חפש מידע עדכני באינטרנט כאשר המשתמש מבקש מידע עדכני, חדשות, או תשובה שדורשת חיפוש ברשת. אחרי קבלת התוצאות, ענה למשתמש בעברית בצורה טבעית וציין מקורות רלוונטיים.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        query: {
+          type: 'STRING',
+          description: 'שאילתת חיפוש תמציתית וברורה בעברית או באנגלית, לפי הצורך.'
+        }
+      },
+      required: ['query']
+    }
+  }]
+};
 
 function pcm8kTo16k(buffer) {
   if (!buffer.length) return Buffer.alloc(0);
@@ -55,7 +73,11 @@ function pcmRms(buffer) {
 
 const app = express();
 app.get('/', (_req, res) => res.type('text/plain').send('ok'));
-app.get('/health', (_req, res) => res.status(200).json({ ok: true, geminiConfigured: !!GEMINI_API_KEY }));
+app.get('/health', (_req, res) => res.status(200).json({
+  ok: true,
+  geminiConfigured: !!GEMINI_API_KEY,
+  webSearchConfigured: !!GROQ_API_KEY
+}));
 
 const server = http.createServer(app);
 const wss = new WebSocketServer({ noServer: true, maxPayload: 512 * 1024 });
@@ -204,6 +226,81 @@ wss.on('connection', ws => {
     }));
   };
 
+  const searchWebWithGroq = async query => {
+    if (!GROQ_API_KEY) {
+      throw new Error('חיפוש באינטרנט אינו מוגדר בשרת (חסר GROQ_API_KEY).');
+    }
+
+    const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${GROQ_API_KEY}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        model: GROQ_SEARCH_MODEL,
+        messages: [
+          {
+            role: 'system',
+            content: 'ענה בעברית. חפש באינטרנט מידע עדכני ורלוונטי לשאילתה. סכם את הממצאים בקצרה, הבחן בין עובדות לאי-ודאות, וכלול קישורים או שמות מקורות ככל שהם זמינים.'
+          },
+          { role: 'user', content: query }
+        ],
+        tools: [{ type: 'browser_search' }]
+      }),
+      signal: AbortSignal.timeout(30000)
+    });
+
+    const result = await response.json().catch(() => null);
+    if (!response.ok) {
+      const detail = result?.error?.message || `Groq returned HTTP ${response.status}`;
+      throw new Error(detail);
+    }
+
+    const content = result?.choices?.[0]?.message?.content;
+    if (typeof content !== 'string' || !content.trim()) {
+      throw new Error('Groq returned an empty search result.');
+    }
+    return content.trim().slice(0, 12000);
+  };
+
+  const handleGeminiToolCalls = async toolCall => {
+    const calls = toolCall?.functionCalls || [];
+    for (const functionCall of calls) {
+      if (functionCall.name !== 'search_web') {
+        console.error(call.callId, 'Gemini requested an unsupported tool:', functionCall.name);
+        continue;
+      }
+
+      let response;
+      try {
+        const query = typeof functionCall.args?.query === 'string'
+          ? functionCall.args.query.trim()
+          : '';
+        if (!query || query.length > 1000) {
+          throw new Error('שאילתת החיפוש ריקה או ארוכה מדי.');
+        }
+        console.log(call.callId, 'Gemini requested web search');
+        response = { results: await searchWebWithGroq(query) };
+      } catch (error) {
+        console.error(call.callId, 'web search failed:', error.message);
+        response = { error: error.message };
+      }
+
+      if (geminiReady && gemini?.readyState === WebSocket.OPEN) {
+        gemini.send(JSON.stringify({
+          toolResponse: {
+            functionResponses: [{
+              id: functionCall.id,
+              name: functionCall.name,
+              response
+            }]
+          }
+        }));
+      }
+    }
+  };
+
   const openGemini = () => {
     if (!GEMINI_API_KEY) {
       console.error('GEMINI_API_KEY is missing');
@@ -227,7 +324,12 @@ wss.on('connection', ws => {
               }
             }
           },
-          systemInstruction: { parts: [{ text: SYSTEM_INSTRUCTION }] }
+          systemInstruction: {
+            parts: [{
+              text: `${SYSTEM_INSTRUCTION}\n\nכאשר המשתמש מבקש חיפוש באינטרנט או מידע עדכני, השתמש בכלי search_web במקום להמציא תשובה. לאחר קבלת התוצאות, נסח למשתמש תשובה קולית טבעית בעברית. אם החיפוש נכשל, הסבר זאת בקצרה ואל תציג תוצאות שלא התקבלו.`
+            }]
+          },
+          tools: [SEARCH_TOOL]
         }
       }));
     });
@@ -246,6 +348,12 @@ wss.on('connection', ws => {
           }
         }));
         return;
+      }
+
+      if (message.toolCall) {
+        handleGeminiToolCalls(message.toolCall).catch(error => {
+          console.error(call.callId, 'failed to handle Gemini tool call:', error.message);
+        });
       }
 
       const serverContent = message.serverContent;
