@@ -27,4 +27,4 @@ services:
       - key: BARGE_IN_RMS
         value: "800"
       - key: BARGE_IN_FRAMES
-        value: "8"
+        value: "3"
