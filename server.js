@@ -3,11 +3,12 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { Readable } from 'node:stream';
 import WebSocket, { WebSocketServer } from 'ws';
+import { Quality, SearchType, Ytdl } from '@distube/ytdl-core';
 
 const require = createRequire(import.meta.url);
 const FFMPEG_PATH = process.env.FFMPEG_PATH || require('ffmpeg-static');
+const YOUTUBE = new Ytdl({ lang: 'he', country: 'IL' });
 const PORT = Number(process.env.PORT) || 3000;
 const GEMINI_API_KEY = String(process.env.GEMINI_API_KEY || '').trim();
 const STREAM_SECRET = String(process.env.STREAM_SECRET || '').trim();
@@ -26,20 +27,6 @@ const MAX_PBX_AUDIO_QUEUE_SECONDS = 30;
 const MAX_PBX_AUDIO_QUEUE_BYTES = MAX_PBX_AUDIO_QUEUE_SECONDS * PBX_AUDIO_BYTES_PER_SECOND;
 const OPENING_GREETING = 'שלום, איך אוכל לעזור לך היום?';
 const MUSIC_PLAYBACK_ENABLED = !!FFMPEG_PATH;
-const isAllowedMusicLicense = value => {
-  try {
-    const license = new URL(String(value));
-    if (license.hostname !== 'creativecommons.org') return false;
-    return [
-      '/licenses/by/',
-      '/licenses/by-sa/',
-      '/publicdomain/zero/',
-      '/publicdomain/mark/'
-    ].some(path => license.pathname.startsWith(path));
-  } catch {
-    return false;
-  }
-};
 const SEARCH_TOOL = {
   functionDeclarations: [{
     name: 'search_web',
@@ -59,7 +46,7 @@ const SEARCH_TOOL = {
 const PLAY_MUSIC_TOOL = {
   functionDeclarations: [{
     name: 'play_music',
-    description: 'חפש מוזיקה עם רישיון Creative Commons או ברשות הציבור ב-Internet Archive והשמע אותה מיד למתקשר. הפעל רק כאשר המשתמש מבקש במפורש לנגן או להשמיע מוזיקה. שלח מילות מפתח קצרות ומדויקות, כולל שם השיר או היוצר; תרגם סגנון מוזיקלי כללי לאנגלית אם צריך.',
+    description: 'חפש שיר ב-YouTube והשמע אותו מיד למתקשר. הפעל רק כאשר המשתמש מבקש במפורש לנגן או להשמיע מוזיקה. שלח מילות מפתח קצרות ומדויקות, כולל שם השיר או האמן.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -311,143 +298,63 @@ wss.on('connection', ws => {
     const searchQuery = String(query || '').trim().slice(0, 200);
     if (!searchQuery) throw new Error('לא התקבלה בקשת חיפוש שיר.');
 
-    const stopWords = new Set([
-      'play', 'song', 'music', 'track', 'please', 'listen', 'me', 'a', 'the', 'of', 'by',
-      'נגן', 'תנגן', 'השמע', 'השמיע', 'שיר', 'שירים', 'מוזיקה', 'לי', 'בבקשה', 'את', 'של'
-    ]);
-    const allTerms = searchQuery.match(/[\p{L}\p{N}]+/gu) || [];
-    const usefulTerms = allTerms.filter(term => !stopWords.has(term.toLowerCase()));
-    const terms = (usefulTerms.length ? usefulTerms : allTerms).slice(0, 8);
-    if (!terms.length) throw new Error('לא נמצאו מילות חיפוש תקינות בבקשת השיר.');
-    const fields = ['title', 'creator', 'subject'];
-    const allTermsQuery = terms
-      .map(term => `(${fields.map(field => `${field}:"${term.replace(/[\\"]/g, '\\$&')}"`).join(' OR ')})`)
-      .join(' AND ');
-    const broadTermsQuery = terms
-      .map(term => `(${fields.map(field => `${field}:"${term.replace(/[\\"]/g, '\\$&')}"`).join(' OR ')})`)
-      .join(' OR ');
-    const queries = [...new Set([allTermsQuery, broadTermsQuery])]
-      .map(value => `mediatype:audio AND (${value})`);
-
-    const findTrack = async item => {
-      if (!item.identifier || (item.licenseurl && !isAllowedMusicLicense(item.licenseurl))) return null;
-
-      const metadataResponse = await fetch(
-        `https://archive.org/metadata/${encodeURIComponent(item.identifier)}`,
-        { signal: AbortSignal.timeout(15000) }
-      );
-      if (!metadataResponse.ok) return null;
-      const metadata = await metadataResponse.json().catch(() => null);
-      if (
-        metadata?.metadata?.mediatype !== 'audio'
-        || !isAllowedMusicLicense(metadata.metadata.licenseurl)
-      ) return null;
-
-      const files = Array.isArray(metadata.files) ? metadata.files : [];
-      const audioFile = files
-        .filter(file =>
-          !file.private
-          && Number(file.size) > 0
-          && String(file.name || '').split('/').every(part => part && part !== '.' && part !== '..')
-          && /\.(mp3|m4a|ogg|flac|wav)$/i.test(String(file.name || ''))
-        )
-        .sort((a, b) => {
-          const rank = name => /\.(mp3)$/i.test(name) ? 0
-            : /\.(m4a)$/i.test(name) ? 1
-              : /\.(ogg)$/i.test(name) ? 2
-                : /\.(flac)$/i.test(name) ? 3 : 4;
-          return rank(a.name) - rank(b.name);
-        })[0];
-      if (!audioFile) return null;
-
-      const filePath = String(audioFile.name).split('/').map(encodeURIComponent).join('/');
-      return {
-        title: String(metadata.metadata.title || item.title || 'מוזיקה').slice(0, 160),
-        creator: String(metadata.metadata.creator || item.creator || '').slice(0, 120),
-        url: `https://archive.org/download/${encodeURIComponent(item.identifier)}/${filePath}`
-      };
-    };
-
-    let track = null;
-    const seenIdentifiers = new Set();
-    for (const query of queries) {
-      const searchUrl = new URL('https://archive.org/advancedsearch.php');
-      searchUrl.searchParams.set('q', query);
-      for (const field of ['identifier', 'title', 'creator', 'licenseurl']) {
-        searchUrl.searchParams.append('fl[]', field);
-      }
-      searchUrl.searchParams.set('rows', '40');
-      searchUrl.searchParams.set('page', '1');
-      searchUrl.searchParams.set('output', 'json');
-
-      const searchResponse = await fetch(searchUrl, {
-        headers: { 'User-Agent': 'KavAIStreaming/1.0 (free licensed music search)' },
-        signal: AbortSignal.timeout(20000)
-      });
-      const searchResult = await searchResponse.json().catch(() => null);
-      if (!searchResponse.ok || !Array.isArray(searchResult?.response?.docs)) {
-        throw new Error(`חיפוש המוזיקה ב-Internet Archive נכשל (HTTP ${searchResponse.status}).`);
-      }
-
-      const candidates = searchResult.response.docs
-        .filter(item => item.identifier && !seenIdentifiers.has(item.identifier))
-        .filter(item => {
-          seenIdentifiers.add(item.identifier);
-          return true;
-        })
-        .slice(0, 30);
-
-      for (let index = 0; index < candidates.length && !track; index += 5) {
-        const batch = await Promise.all(candidates.slice(index, index + 5).map(async item => {
-          try {
-            return await findTrack(item);
-          } catch (error) {
-            console.warn('music metadata lookup failed:', item.identifier, error.message);
-            return null;
-          }
-        }));
-        track = batch.find(Boolean) || null;
-      }
-      if (track) break;
-    }
-
-    if (!track) {
-      throw new Error('לא נמצאה תוצאה זמינה עם רישיון מתאים וקובץ אודיו נתמך.');
-    }
-
-    const title = [track.title, track.creator].filter(Boolean).join(' - ').slice(0, 200);
-    const controller = new AbortController();
-    const audioTimeout = setTimeout(() => controller.abort(), 30000);
-    let audioResponse;
-    try {
-      audioResponse = await fetch(track.url, { signal: controller.signal });
-    } finally {
-      clearTimeout(audioTimeout);
-    }
-    if (!audioResponse.ok || !audioResponse.body) {
-      throw new Error(`לא ניתן להוריד את השיר (HTTP ${audioResponse.status}).`);
-    }
-
     if (musicPlayback) sendClear('replacing current music playback');
-    const child = spawn(FFMPEG_PATH, [
-      '-nostdin', '-hide_banner', '-loglevel', 'error',
-      '-i', 'pipe:0', '-vn', '-t', String(MUSIC_MAX_SECONDS),
-      '-f', 's16le', '-acodec', 'pcm_s16le', '-ar', '8000', '-ac', '1',
-      'pipe:1'
-    ], { stdio: ['pipe', 'pipe', 'ignore'] });
-
+    const controller = new AbortController();
+    let playback;
     const playbackResult = new Promise(resolve => {
-      const playback = {
-        child,
+      playback = {
         controller,
         finished: false,
         outputPaused: false,
         processClosed: false,
         resolve,
         source: null,
-        title
+        child: null,
+        started: false,
+        title: 'המוזיקה שביקשת'
       };
       musicPlayback = playback;
+    });
+
+    try {
+      let songs = await YOUTUBE.search(searchQuery, {
+        type: SearchType.Song,
+        music: true,
+        limit: 5,
+        signal: controller.signal
+      });
+      if (playback.finished) return playbackResult;
+
+      let song = songs.find(item =>
+        item.id && !item.isLive && !item.isUpcoming
+        && (!item.lengthSeconds || item.lengthSeconds <= MUSIC_MAX_SECONDS)
+      );
+      if (!song) {
+        songs = await YOUTUBE.search(searchQuery, {
+          type: SearchType.Video,
+          limit: 5,
+          signal: controller.signal
+        });
+        if (playback.finished) return playbackResult;
+        song = songs.find(item =>
+          item.id && !item.isLive && !item.isUpcoming
+          && (!item.lengthSeconds || item.lengthSeconds <= MUSIC_MAX_SECONDS)
+        );
+      }
+      if (!song) {
+        throw new Error('לא נמצאה ב-YouTube תוצאת שיר זמינה שמתאימה לבקשה.');
+      }
+
+      const title = [song.title, song.author?.name].filter(Boolean).join(' - ').slice(0, 200);
+      playback.title = title || 'השיר שביקשת';
+      const child = spawn(FFMPEG_PATH, [
+        '-nostdin', '-hide_banner', '-loglevel', 'error',
+        '-i', 'pipe:0', '-vn', '-t', String(MUSIC_MAX_SECONDS),
+        '-f', 's16le', '-acodec', 'pcm_s16le', '-ar', '8000', '-ac', '1',
+        'pipe:1'
+      ], { stdio: ['pipe', 'pipe', 'ignore'] });
+      playback.child = child;
+      playback.started = true;
 
       let carry = Buffer.alloc(0);
       child.stdout.on('data', chunk => {
@@ -497,10 +404,15 @@ wss.on('connection', ws => {
         }
       });
 
-      playback.source = Readable.fromWeb(audioResponse.body);
+      playback.source = YOUTUBE.download(song.url, {
+        quality: Quality.HighestAudio,
+        filter: { hasAudio: true, hasVideo: false },
+        signal: controller.signal,
+        highWaterMark: 1024 * 1024
+      });
       playback.source.on('error', error => {
         if (playback.finished) return;
-        console.error(call.callId, 'music download stream failed:', error.message);
+        console.error(call.callId, 'YouTube audio stream failed:', error.message);
         finishMusicPlayback(playback, { error: 'הורדת השיר נכשלה.' }, {
           clearAudio: true,
           terminate: true
@@ -508,9 +420,17 @@ wss.on('connection', ws => {
         sendPBX({ type: 'clear' });
       });
       playback.source.pipe(child.stdin);
-    });
-
-    console.log(call.callId, 'starting free-licensed music playback:', title);
+      console.log(call.callId, 'starting YouTube music playback:', title);
+    } catch (error) {
+      if (!playback.finished) {
+        console.error(call.callId, 'YouTube music playback failed:', error.message);
+        finishMusicPlayback(playback, { error: 'חיפוש השיר או הכנת ההשמעה נכשלו.' }, {
+          clearAudio: playback.started,
+          terminate: true
+        });
+        if (playback.started) sendPBX({ type: 'clear' });
+      }
+    }
     return playbackResult;
   };
 
@@ -629,7 +549,7 @@ wss.on('connection', ws => {
           },
           systemInstruction: {
             parts: [{
-              text: `${SYSTEM_INSTRUCTION}\n\nכאשר המשתמש מבקש חיפוש באינטרנט או מידע עדכני, השתמש בכלי search_web במקום להמציא תשובה. לאחר קבלת התוצאות, נסח למשתמש תשובה קולית טבעית בעברית. אם החיפוש נכשל, הסבר זאת בקצרה ואל תציג תוצאות שלא התקבלו.${MUSIC_PLAYBACK_ENABLED ? '\n\nכאשר המשתמש מבקש במפורש לנגן שיר או מוזיקה, השתמש בכלי play_music. השרת יחפש ב-Internet Archive רק הקלטות עם רישיון Creative Commons מסוג BY או BY-SA, או ברשות הציבור, וישמיע את ההתאמה הראשונה ישירות בטלפון. אל תדבר מעל המוזיקה; לאחר סיום ההשמעה ציין בקצרה את שם היצירה והיוצר כפי שחזרו בתוצאות. אם המתקשר מתחיל לדבר, ההשמעה נעצרת והשיחה ממשיכה. אם לא נמצאה יצירה מותרת להשמעה, הסבר זאת בקצרה.' : ''}`
+              text: `${SYSTEM_INSTRUCTION}\n\nכאשר המשתמש מבקש חיפוש באינטרנט או מידע עדכני, השתמש בכלי search_web במקום להמציא תשובה. לאחר קבלת התוצאות, נסח למשתמש תשובה קולית טבעית בעברית. אם החיפוש נכשל, הסבר זאת בקצרה ואל תציג תוצאות שלא התקבלו.${MUSIC_PLAYBACK_ENABLED ? '\n\nכאשר המשתמש מבקש במפורש לנגן שיר או מוזיקה, השתמש בכלי play_music. השרת יחפש ב-YouTube ותשמיע את התוצאה המתאימה הראשונה ישירות לטלפון. אל תדבר מעל המוזיקה; לאחר סיום ההשמעה ציין בקצרה את שם השיר והאמן כפי שחזרו בתוצאות. אם המתקשר מתחיל לדבר, ההשמעה נעצרת והשיחה ממשיכה. אם לא נמצאה תוצאה זמינה שמתאימה לבקשה, הסבר זאת בקצרה.' : ''}`
             }]
           },
           tools: [SEARCH_TOOL, ...(MUSIC_PLAYBACK_ENABLED ? [PLAY_MUSIC_TOOL] : [])]
