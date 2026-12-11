@@ -59,7 +59,7 @@ const SEARCH_TOOL = {
 const PLAY_MUSIC_TOOL = {
   functionDeclarations: [{
     name: 'play_music',
-    description: 'חפש מוזיקה עם רישיון Creative Commons או ברשות הציבור ב-Internet Archive והשמע אותה מיד למתקשר. הפעל רק כאשר המשתמש מבקש במפורש לנגן או להשמיע מוזיקה. בחר את התוצאה המתאימה ביותר לבקשה.',
+    description: 'חפש מוזיקה עם רישיון Creative Commons או ברשות הציבור ב-Internet Archive והשמע אותה מיד למתקשר. הפעל רק כאשר המשתמש מבקש במפורש לנגן או להשמיע מוזיקה. שלח מילות מפתח קצרות ומדויקות, כולל שם השיר או היוצר; תרגם סגנון מוזיקלי כללי לאנגלית אם צריך.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -311,47 +311,37 @@ wss.on('connection', ws => {
     const searchQuery = String(query || '').trim().slice(0, 200);
     if (!searchQuery) throw new Error('לא התקבלה בקשת חיפוש שיר.');
 
-    const terms = searchQuery.match(/[\p{L}\p{N}]+/gu)?.slice(0, 8) || [];
+    const stopWords = new Set([
+      'play', 'song', 'music', 'track', 'please', 'listen', 'me', 'a', 'the', 'of', 'by',
+      'נגן', 'תנגן', 'השמע', 'השמיע', 'שיר', 'שירים', 'מוזיקה', 'לי', 'בבקשה', 'את', 'של'
+    ]);
+    const allTerms = searchQuery.match(/[\p{L}\p{N}]+/gu) || [];
+    const usefulTerms = allTerms.filter(term => !stopWords.has(term.toLowerCase()));
+    const terms = (usefulTerms.length ? usefulTerms : allTerms).slice(0, 8);
     if (!terms.length) throw new Error('לא נמצאו מילות חיפוש תקינות בבקשת השיר.');
     const fields = ['title', 'creator', 'subject'];
-    const phrase = terms
+    const allTermsQuery = terms
       .map(term => `(${fields.map(field => `${field}:"${term.replace(/[\\"]/g, '\\$&')}"`).join(' OR ')})`)
       .join(' AND ');
-    const searchUrl = new URL('https://archive.org/advancedsearch.php');
-    searchUrl.searchParams.set(
-      'q',
-      `mediatype:audio AND ${phrase}`
-    );
-    for (const field of ['identifier', 'title', 'creator', 'licenseurl']) {
-      searchUrl.searchParams.append('fl[]', field);
-    }
-    searchUrl.searchParams.set('rows', '10');
-    searchUrl.searchParams.set('page', '1');
-    searchUrl.searchParams.set('output', 'json');
+    const broadTermsQuery = terms
+      .map(term => `(${fields.map(field => `${field}:"${term.replace(/[\\"]/g, '\\$&')}"`).join(' OR ')})`)
+      .join(' OR ');
+    const queries = [...new Set([allTermsQuery, broadTermsQuery])]
+      .map(value => `mediatype:audio AND (${value})`);
 
-    const searchResponse = await fetch(searchUrl, {
-      headers: { 'User-Agent': 'KavAIStreaming/1.0 (free licensed music search)' },
-      signal: AbortSignal.timeout(20000)
-    });
-    const searchResult = await searchResponse.json().catch(() => null);
-    if (!searchResponse.ok || !Array.isArray(searchResult?.response?.docs)) {
-      throw new Error(`חיפוש המוזיקה ב-Internet Archive נכשל (HTTP ${searchResponse.status}).`);
-    }
-
-    let track = null;
-    for (const item of searchResult.response.docs) {
-      if (!item.identifier || !isAllowedMusicLicense(item.licenseurl)) continue;
+    const findTrack = async item => {
+      if (!item.identifier || (item.licenseurl && !isAllowedMusicLicense(item.licenseurl))) return null;
 
       const metadataResponse = await fetch(
         `https://archive.org/metadata/${encodeURIComponent(item.identifier)}`,
         { signal: AbortSignal.timeout(15000) }
       );
-      if (!metadataResponse.ok) continue;
+      if (!metadataResponse.ok) return null;
       const metadata = await metadataResponse.json().catch(() => null);
       if (
         metadata?.metadata?.mediatype !== 'audio'
         || !isAllowedMusicLicense(metadata.metadata.licenseurl)
-      ) continue;
+      ) return null;
 
       const files = Array.isArray(metadata.files) ? metadata.files : [];
       const audioFile = files
@@ -368,17 +358,59 @@ wss.on('connection', ws => {
                 : /\.(flac)$/i.test(name) ? 3 : 4;
           return rank(a.name) - rank(b.name);
         })[0];
-      if (!audioFile) continue;
+      if (!audioFile) return null;
 
       const filePath = String(audioFile.name).split('/').map(encodeURIComponent).join('/');
-      track = {
+      return {
         title: String(metadata.metadata.title || item.title || 'מוזיקה').slice(0, 160),
         creator: String(metadata.metadata.creator || item.creator || '').slice(0, 120),
-        license: String(metadata.metadata.licenseurl),
         url: `https://archive.org/download/${encodeURIComponent(item.identifier)}/${filePath}`
       };
-      break;
+    };
+
+    let track = null;
+    const seenIdentifiers = new Set();
+    for (const query of queries) {
+      const searchUrl = new URL('https://archive.org/advancedsearch.php');
+      searchUrl.searchParams.set('q', query);
+      for (const field of ['identifier', 'title', 'creator', 'licenseurl']) {
+        searchUrl.searchParams.append('fl[]', field);
+      }
+      searchUrl.searchParams.set('rows', '40');
+      searchUrl.searchParams.set('page', '1');
+      searchUrl.searchParams.set('output', 'json');
+
+      const searchResponse = await fetch(searchUrl, {
+        headers: { 'User-Agent': 'KavAIStreaming/1.0 (free licensed music search)' },
+        signal: AbortSignal.timeout(20000)
+      });
+      const searchResult = await searchResponse.json().catch(() => null);
+      if (!searchResponse.ok || !Array.isArray(searchResult?.response?.docs)) {
+        throw new Error(`חיפוש המוזיקה ב-Internet Archive נכשל (HTTP ${searchResponse.status}).`);
+      }
+
+      const candidates = searchResult.response.docs
+        .filter(item => item.identifier && !seenIdentifiers.has(item.identifier))
+        .filter(item => {
+          seenIdentifiers.add(item.identifier);
+          return true;
+        })
+        .slice(0, 30);
+
+      for (let index = 0; index < candidates.length && !track; index += 5) {
+        const batch = await Promise.all(candidates.slice(index, index + 5).map(async item => {
+          try {
+            return await findTrack(item);
+          } catch (error) {
+            console.warn('music metadata lookup failed:', item.identifier, error.message);
+            return null;
+          }
+        }));
+        track = batch.find(Boolean) || null;
+      }
+      if (track) break;
     }
+
     if (!track) {
       throw new Error('לא נמצאה תוצאה זמינה עם רישיון מתאים וקובץ אודיו נתמך.');
     }
