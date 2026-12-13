@@ -1,16 +1,8 @@
 import express from 'express';
 import http from 'node:http';
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
-import { createRequire } from 'node:module';
-import { Readable } from 'node:stream';
 import WebSocket, { WebSocketServer } from 'ws';
 
-const require = createRequire(import.meta.url);
-const FFMPEG_PATH = process.env.FFMPEG_PATH || require('ffmpeg-static');
-const MUSIC_SOURCE_BASE_URL = 'https://shir-bot.ze-kal.top';
-const MUSIC_SEARCH_INDEX_URL = new URL('/assets/data/search-index.json', MUSIC_SOURCE_BASE_URL);
-const MUSIC_SOURCE_REQUEST_TIMEOUT_MS = 15_000;
 const PORT = Number(process.env.PORT) || 3000;
 const GEMINI_API_KEY = String(process.env.GEMINI_API_KEY || '').trim();
 const STREAM_SECRET = String(process.env.STREAM_SECRET || '').trim();
@@ -38,7 +30,6 @@ function shouldTryNextGroqKey(status, detail) {
   if ([401, 402, 403, 429, 500, 502, 503, 504].includes(status)) return true;
   return /(?:credit|quota|rate.?limit|too many|insufficient|unauthori[zs]ed|invalid.*api.*key)/iu.test(detail);
 }
-const MUSIC_MAX_SECONDS = Math.max(60, Number(process.env.MUSIC_MAX_MIN) || 10) * 60;
 const BARGE_IN_RMS = Number(process.env.BARGE_IN_RMS) || 800;
 const BARGE_IN_FRAMES = Math.max(1, Number(process.env.BARGE_IN_FRAMES) || 3);
 const PBX_AUDIO_FRAME_BYTES = 320;
@@ -47,7 +38,6 @@ const PBX_AUDIO_BYTES_PER_SECOND = 8000 * 2;
 const MAX_PBX_AUDIO_QUEUE_SECONDS = 30;
 const MAX_PBX_AUDIO_QUEUE_BYTES = MAX_PBX_AUDIO_QUEUE_SECONDS * PBX_AUDIO_BYTES_PER_SECOND;
 const OPENING_GREETING = 'שלום, איך אוכל לעזור לך היום?';
-const MUSIC_PLAYBACK_ENABLED = !!FFMPEG_PATH;
 const SEARCH_TOOL = {
   functionDeclarations: [{
     name: 'search_web',
@@ -64,125 +54,6 @@ const SEARCH_TOOL = {
     }
   }]
 };
-const PLAY_MUSIC_TOOL = {
-  functionDeclarations: [{
-    name: 'play_music',
-    description: 'חפש שיר בקטלוג המוזיקה המורשה של Shir Bot והשמע אותו מיד למתקשר. הפעל רק כאשר המשתמש מבקש במפורש לנגן או להשמיע מוזיקה. שלח מילות מפתח קצרות ומדויקות, כולל שם השיר או האמן.',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        query: {
-          type: 'STRING',
-          description: 'שם השיר, האמן או סגנון המוזיקה שהמשתמש ביקש.'
-        }
-      },
-      required: ['query']
-    }
-  }]
-};
-
-function getHtmlAttribute(tag, name) {
-  const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const match = tag.match(new RegExp(`\\b${escapedName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'iu'));
-  return match ? (match[1] ?? match[2] ?? match[3]) : '';
-}
-
-function decodeHtmlEntities(value) {
-  return value
-    .replace(/&amp;/giu, '&')
-    .replace(/&quot;/giu, '"')
-    .replace(/&#39;|&apos;/giu, '\'')
-    .replace(/&lt;/giu, '<')
-    .replace(/&gt;/giu, '>');
-}
-
-function getMusicDownloadUrl(html, songUrl) {
-  for (const header of html.matchAll(/<header\b[^>]*>/giu)) {
-    const tag = header[0];
-    if (getHtmlAttribute(tag, 'class').split(/\s+/u).includes('song-hero')) {
-      const driveId = getHtmlAttribute(tag, 'data-drive-id');
-      if (driveId) {
-        return `https://drive.google.com/uc?export=download&id=${encodeURIComponent(driveId)}`;
-      }
-    }
-  }
-
-  for (const anchor of html.matchAll(/<a\b[^>]*>[\s\S]*?<\/a\s*>/giu)) {
-    const tag = anchor[0].match(/^<a\b[^>]*>/iu)?.[0] || '';
-    const href = decodeHtmlEntities(getHtmlAttribute(tag, 'href'));
-    if (!href) continue;
-
-    const label = anchor[0].slice(tag.length).replace(/<[^>]*>/gu, '').toLowerCase();
-    if (!label.includes('הורד') && !label.includes('download') && !/\.mp3(?:$|[?#])/iu.test(href)) continue;
-
-    const url = new URL(href, songUrl);
-    if (
-      url.protocol === 'https:'
-      && (url.hostname === new URL(MUSIC_SOURCE_BASE_URL).hostname || url.hostname === 'drive.google.com')
-    ) {
-      return url.href;
-    }
-  }
-
-  return null;
-}
-
-async function fetchMusicResponse(url, signal) {
-  const timeoutController = new AbortController();
-  const timeout = setTimeout(
-    () => timeoutController.abort(new Error('Music source request timed out')),
-    MUSIC_SOURCE_REQUEST_TIMEOUT_MS
-  );
-  let response;
-  try {
-    response = await fetch(url, {
-      signal: AbortSignal.any([signal, timeoutController.signal])
-    });
-  } finally {
-    clearTimeout(timeout);
-  }
-  if (!response.ok) {
-    throw new Error(`Music source returned HTTP ${response.status}`);
-  }
-  return response;
-}
-
-async function findMusicTracks(query, signal) {
-  const response = await fetchMusicResponse(MUSIC_SEARCH_INDEX_URL, signal);
-  const index = await response.json();
-  if (!Array.isArray(index?.artists) || !Array.isArray(index?.songs)) {
-    throw new Error('Music source returned an invalid search index');
-  }
-
-  const artistNames = index.artists.map(artist => Array.isArray(artist) ? String(artist[0] || '') : '');
-  const normalizedQuery = query.toLocaleLowerCase();
-  const queryTerms = normalizedQuery.split(/\s+/u).filter(Boolean);
-  const seenIds = new Set();
-  const tracks = [];
-
-  for (const entry of index.songs) {
-    if (!Array.isArray(entry) || entry.length < 5 || !entry[4]) continue;
-    const [rawId, rawTitle, , artistIndex] = entry;
-    const id = String(rawId ?? '');
-    const title = String(rawTitle ?? '');
-    if (!/^[\w-]+$/u.test(id) || !title) continue;
-
-    const artist = artistNames[artistIndex] || 'Unknown';
-    const searchableText = `${title} ${artist}`.toLocaleLowerCase();
-    if (
-      seenIds.has(id)
-      || !queryTerms.every(term => searchableText.includes(term))
-    ) {
-      continue;
-    }
-
-    seenIds.add(id);
-    tracks.push({ id, title, artist });
-    if (tracks.length === 5) break;
-  }
-
-  return tracks;
-}
 
 function pcm8kTo16k(buffer) {
   if (!buffer.length) return Buffer.alloc(0);
@@ -225,8 +96,7 @@ app.get('/health', (_req, res) => res.status(200).json({
   ok: true,
   geminiConfigured: !!GEMINI_API_KEY,
   webSearchConfigured: getGroqApiKeys().length > 0,
-  groqApiKeyCount: getGroqApiKeys().length,
-  musicPlaybackConfigured: MUSIC_PLAYBACK_ENABLED
+  groqApiKeyCount: getGroqApiKeys().length
 }));
 
 const server = http.createServer(app);
@@ -259,68 +129,11 @@ wss.on('connection', ws => {
   let droppingAssistantAudio = false;
   let aiSpeaking = false;
   let loudFrames = 0;
-  let maxCallerRmsSinceLog = 0;
   const pbxAudioQueue = [];
   let pbxAudioQueueOffset = 0;
   let pbxAudioQueueBytes = 0;
   let pbxAudioQueuePeakBytes = 0;
   let pbxPlaybackTimer = null;
-  let musicPlayback = null;
-
-  const finishMusicPlayback = (playback, result, options = {}) => {
-    if (playback.finished) return;
-    playback.finished = true;
-    if (musicPlayback === playback) musicPlayback = null;
-    if (options.clearAudio) {
-      pbxAudioQueue.length = 0;
-      pbxAudioQueueOffset = 0;
-      pbxAudioQueueBytes = 0;
-      pbxAudioQueuePeakBytes = 0;
-      aiSpeaking = false;
-      if (pbxPlaybackTimer) {
-        clearInterval(pbxPlaybackTimer);
-        pbxPlaybackTimer = null;
-      }
-    }
-    if (options.terminate) {
-      playback.controller.abort();
-      playback.source?.destroy();
-      playback.child?.kill();
-    }
-    console.log(
-      call.callId,
-      'music playback ended:',
-      result.status || result.error || 'unknown',
-      'music source bytes:',
-      playback.sourceBytes || 0,
-      'decoded PCM bytes:',
-      playback.decodedBytes || 0,
-      'PBX audio bytes sent:',
-      playback.pbxBytesSent || 0,
-      'queued bytes remaining:',
-      pbxAudioQueueBytes
-    );
-    playback.resolve(result);
-  };
-
-  const stopMusic = reason => {
-    if (!musicPlayback) return;
-    finishMusicPlayback(musicPlayback, {
-      status: 'interrupted',
-      title: musicPlayback.title,
-      reason
-    }, { terminate: true });
-  };
-
-  const resumeMusicDecoder = () => {
-    if (
-      musicPlayback?.outputPaused &&
-      pbxAudioQueueBytes < PBX_AUDIO_BYTES_PER_SECOND
-    ) {
-      musicPlayback.outputPaused = false;
-      musicPlayback.child.stdout.resume();
-    }
-  };
 
   const closeGemini = () => {
     if (gemini && gemini.readyState === WebSocket.OPEN) gemini.close();
@@ -333,9 +146,8 @@ wss.on('connection', ws => {
   };
 
   const sendClear = reason => {
-    const hadPlayback = aiSpeaking || pbxAudioQueueBytes > 0 || !!musicPlayback;
+    const hadPlayback = aiSpeaking || pbxAudioQueueBytes > 0;
     if (!hadPlayback) return;
-    stopMusic(reason);
     aiSpeaking = false;
     pbxAudioQueue.length = 0;
     pbxAudioQueueOffset = 0;
@@ -370,12 +182,6 @@ wss.on('connection', ws => {
       );
       pbxAudioQueuePeakBytes = 0;
       pbxWsBufferedPeakBytes = 0;
-      if (musicPlayback?.processClosed) {
-        finishMusicPlayback(musicPlayback, {
-          status: 'finished',
-          title: musicPlayback.title
-        }, { terminate: true });
-      }
       return;
     }
 
@@ -397,14 +203,7 @@ wss.on('connection', ws => {
       }
     }
     ws.send(frame, { binary: true });
-    if (musicPlayback) {
-      musicPlayback.pbxBytesSent += frame.length;
-      if (musicPlayback.pbxBytesSent === frame.length) {
-        console.log(call.callId, 'first music audio frame sent to PBX:', frame.length, 'bytes');
-      }
-    }
     pbxWsBufferedPeakBytes = Math.max(pbxWsBufferedPeakBytes, ws.bufferedAmount);
-    resumeMusicDecoder();
   };
 
   let pbxAudioFlushPending = false;
@@ -435,193 +234,6 @@ wss.on('connection', ws => {
     pbxAudioFlushPending = false;
     aiSpeaking = true;
     if (!pbxPlaybackTimer) pbxPlaybackTimer = setInterval(pumpPbxAudio, PBX_AUDIO_FRAME_MS);
-  };
-
-  const playMusic = async query => {
-    if (!MUSIC_PLAYBACK_ENABLED) throw new Error('השמעת מוזיקה אינה זמינה: ממיר FFmpeg לא הותקן.');
-
-    const searchQuery = String(query || '').trim().slice(0, 200);
-    if (!searchQuery) throw new Error('לא התקבלה בקשת חיפוש שיר.');
-
-    if (musicPlayback) sendClear('replacing current music playback');
-    const controller = new AbortController();
-    let playback;
-    const playbackResult = new Promise(resolve => {
-      playback = {
-        controller,
-        finished: false,
-        outputPaused: false,
-        processClosed: false,
-        resolve,
-        source: null,
-        child: null,
-        started: false,
-        title: 'המוזיקה שביקשת',
-        sourceBytes: 0,
-        decodedBytes: 0,
-        pbxBytesSent: 0
-      };
-      musicPlayback = playback;
-    });
-
-    try {
-      console.log(
-        call.callId,
-        'music playback settings: barge-in RMS threshold:',
-        BARGE_IN_RMS,
-        'required consecutive frames:',
-        BARGE_IN_FRAMES
-      );
-      const tracks = await findMusicTracks(searchQuery, controller.signal);
-      if (playback.finished) return playbackResult;
-
-      let selectedTrack = null;
-      for (const track of tracks) {
-        const songUrl = new URL(`/song/${encodeURIComponent(track.id)}/`, MUSIC_SOURCE_BASE_URL);
-        const songPage = await fetchMusicResponse(songUrl, controller.signal);
-        const downloadUrl = getMusicDownloadUrl(await songPage.text(), songUrl);
-        if (playback.finished) return playbackResult;
-        if (downloadUrl) {
-          selectedTrack = { ...track, downloadUrl };
-          break;
-        }
-        console.warn(call.callId, 'music catalog entry has no downloadable audio:', track.id);
-      }
-      if (!selectedTrack) {
-        throw new Error('לא נמצא בקטלוג שיר זמין שמתאים לבקשה.');
-      }
-
-      const title = [selectedTrack.title, selectedTrack.artist].filter(Boolean).join(' - ').slice(0, 200);
-      playback.title = title || 'השיר שביקשת';
-      const sourceResponse = await fetchMusicResponse(selectedTrack.downloadUrl, controller.signal);
-      if (playback.finished) return playbackResult;
-      const contentType = sourceResponse.headers.get('content-type') || '';
-      if (/^(?:text\/html|application\/json)\b/iu.test(contentType)) {
-        throw new Error(`Music source returned an unsupported content type: ${contentType}`);
-      }
-      if (!sourceResponse.body) {
-        throw new Error('Music source returned an empty response');
-      }
-
-      const child = spawn(FFMPEG_PATH, [
-        '-nostdin', '-hide_banner', '-loglevel', 'error',
-        '-i', 'pipe:0', '-vn', '-t', String(MUSIC_MAX_SECONDS),
-        '-f', 's16le', '-acodec', 'pcm_s16le', '-ar', '8000', '-ac', '1',
-        'pipe:1'
-      ], { stdio: ['pipe', 'pipe', 'pipe'] });
-      playback.child = child;
-      playback.started = true;
-      let decoderError = '';
-      child.stderr.setEncoding('utf8');
-      child.stderr.on('data', chunk => {
-        decoderError = `${decoderError}${chunk}`.slice(-2000);
-      });
-
-      let carry = Buffer.alloc(0);
-      child.stdout.on('data', chunk => {
-        playback.decodedBytes += chunk.length;
-        if (playback.decodedBytes === chunk.length) {
-          console.log(call.callId, 'first decoded music audio received:', chunk.length, 'bytes');
-        }
-        const data = carry.length ? Buffer.concat([carry, chunk]) : chunk;
-        const evenLength = data.length - (data.length % 2);
-        if (evenLength) enqueuePbxAudio(data.subarray(0, evenLength));
-        carry = evenLength < data.length ? data.subarray(evenLength) : Buffer.alloc(0);
-
-        if (pbxAudioQueueBytes >= PBX_AUDIO_BYTES_PER_SECOND * 2) {
-          playback.outputPaused = true;
-          child.stdout.pause();
-        }
-      });
-
-      child.on('error', error => {
-        if (playback.finished) return;
-        console.error(call.callId, 'music decoder failed:', error.message);
-        finishMusicPlayback(playback, { error: 'ממיר האודיו לא הצליח להפעיל את השיר.' }, {
-          clearAudio: true,
-          terminate: true
-        });
-        sendPBX({ type: 'clear' });
-      });
-
-      child.on('close', (code, signal) => {
-        if (playback.finished) return;
-        console.log(
-          call.callId,
-          'music decoder closed; exit code:',
-          code,
-          'signal:',
-          signal || 'none',
-          'source bytes:',
-          playback.sourceBytes,
-          'decoded PCM bytes:',
-          playback.decodedBytes,
-          decoderError ? `FFmpeg: ${decoderError.trim()}` : ''
-        );
-        if (code !== 0) {
-          finishMusicPlayback(playback, { error: 'פענוח השיר נכשל.' }, {
-            clearAudio: true,
-            terminate: true
-          });
-          sendPBX({ type: 'clear' });
-          return;
-        }
-        playback.processClosed = true;
-        pbxAudioFlushPending = true;
-        if (pbxAudioQueueBytes === 0) {
-          finishMusicPlayback(playback, { status: 'finished', title }, { terminate: true });
-        } else if (!pbxPlaybackTimer) {
-          pbxPlaybackTimer = setInterval(pumpPbxAudio, PBX_AUDIO_FRAME_MS);
-        }
-      });
-
-      child.stdin.on('error', error => {
-        if (!playback.finished) {
-          console.error(call.callId, 'music input failed:', error.message);
-        }
-      });
-
-      playback.source = Readable.fromWeb(sourceResponse.body);
-      playback.source.on('error', error => {
-        if (playback.finished) return;
-        console.error(
-          call.callId,
-          'music source stream failed after bytes:',
-          playback.sourceBytes,
-          'code:',
-          error.code || 'unknown',
-          error.message,
-          'cause:',
-          error.cause?.message || 'not provided'
-        );
-        finishMusicPlayback(playback, { error: 'הורדת השיר נכשלה.' }, {
-          clearAudio: true,
-          terminate: true
-        });
-        sendPBX({ type: 'clear' });
-      });
-      playback.source.on('data', chunk => {
-        playback.sourceBytes += chunk.length;
-        if (playback.sourceBytes === chunk.length) {
-          console.log(call.callId, 'first music source audio data received:', chunk.length, 'bytes');
-        }
-      });
-      playback.source.on('end', () => {
-        console.log(call.callId, 'music source stream ended; bytes:', playback.sourceBytes);
-      });
-      playback.source.pipe(child.stdin);
-      console.log(call.callId, 'selected catalog track; audio stream requested:', title);
-    } catch (error) {
-      if (!playback.finished) {
-        console.error(call.callId, 'catalog music playback failed:', error.message);
-        finishMusicPlayback(playback, { error: 'חיפוש השיר או הכנת ההשמעה נכשלו.' }, {
-          clearAudio: playback.started,
-          terminate: true
-        });
-        if (playback.started) sendPBX({ type: 'clear' });
-      }
-    }
-    return playbackResult;
   };
 
   const sendAudioToGemini = audio => {
@@ -693,28 +305,23 @@ wss.on('connection', ws => {
   const handleGeminiToolCalls = async toolCall => {
     const calls = toolCall?.functionCalls || [];
     for (const functionCall of calls) {
+      if (functionCall.name !== 'search_web') {
+        console.error(call.callId, 'Gemini requested an unsupported tool:', functionCall.name);
+        continue;
+      }
+
       let response;
       try {
         const query = typeof functionCall.args?.query === 'string'
           ? functionCall.args.query.trim()
           : '';
-        if (functionCall.name === 'search_web') {
-          if (!query || query.length > 1000) {
-            throw new Error('שאילתת החיפוש ריקה או ארוכה מדי.');
-          }
-          console.log(call.callId, 'Gemini requested web search');
-          response = { results: await searchWebWithGroq(query) };
-        } else if (functionCall.name === 'play_music') {
-          if (!query || query.length > 200) {
-            throw new Error('בקשת השיר ריקה או ארוכה מדי.');
-          }
-          console.log(call.callId, 'Gemini requested music playback');
-          response = await playMusic(query);
-        } else {
-          throw new Error(`Gemini requested an unsupported tool: ${functionCall.name}`);
+        if (!query || query.length > 1000) {
+          throw new Error('שאילתת החיפוש ריקה או ארוכה מדי.');
         }
+        console.log(call.callId, 'Gemini requested web search');
+        response = { results: await searchWebWithGroq(query) };
       } catch (error) {
-        console.error(call.callId, 'Gemini tool failed:', error.message);
+        console.error(call.callId, 'web search failed:', error.message);
         response = { error: error.message };
       }
 
@@ -757,10 +364,10 @@ wss.on('connection', ws => {
           },
           systemInstruction: {
             parts: [{
-              text: `${SYSTEM_INSTRUCTION}\n\nכאשר המשתמש מבקש חיפוש באינטרנט או מידע עדכני, השתמש בכלי search_web במקום להמציא תשובה. לאחר קבלת התוצאות, נסח למשתמש תשובה קולית טבעית בעברית. אם החיפוש נכשל, הסבר זאת בקצרה ואל תציג תוצאות שלא התקבלו.${MUSIC_PLAYBACK_ENABLED ? '\n\nכאשר המשתמש מבקש במפורש לנגן שיר או מוזיקה, השתמש בכלי play_music. השרת יחפש בקטלוג המוזיקה המורשה של Shir Bot וישמיע את התוצאה המתאימה הראשונה ישירות לטלפון. אל תדבר מעל המוזיקה; לאחר סיום ההשמעה ציין בקצרה את שם השיר והאמן כפי שחזרו בתוצאות. אם המתקשר מתחיל לדבר, ההשמעה נעצרת והשיחה ממשיכה. אם לא נמצאה תוצאה זמינה שמתאימה לבקשה, הסבר זאת בקצרה.' : ''}`
+              text: `${SYSTEM_INSTRUCTION}\n\nכאשר המשתמש מבקש חיפוש באינטרנט או מידע עדכני, השתמש בכלי search_web במקום להמציא תשובה. לאחר קבלת התוצאות, נסח למשתמש תשובה קולית טבעית בעברית. אם החיפוש נכשל, הסבר זאת בקצרה ואל תציג תוצאות שלא התקבלו.`
             }]
           },
-          tools: [SEARCH_TOOL, ...(MUSIC_PLAYBACK_ENABLED ? [PLAY_MUSIC_TOOL] : [])]
+          tools: [SEARCH_TOOL]
         }
       }));
     });
@@ -805,7 +412,7 @@ wss.on('connection', ws => {
 
       const parts = serverContent?.modelTurn?.parts || [];
       for (const part of parts) {
-        if (droppingAssistantAudio || musicPlayback) continue;
+        if (droppingAssistantAudio) continue;
         const inline = part.inlineData || part.inline_data;
         const base64 = inline?.data;
         if (!base64) continue;
@@ -867,7 +474,6 @@ wss.on('connection', ws => {
       const audio = Buffer.isBuffer(data) ? data : Buffer.from(data);
       if (audio.length < 2) return;
       const rms = pcmRms(audio);
-      maxCallerRmsSinceLog = Math.max(maxCallerRmsSinceLog, rms);
       callerAudioFrames++;
       if (callerAudioFrames === 1 || callerAudioFrames % 250 === 0) {
         console.log(
@@ -878,28 +484,14 @@ wss.on('connection', ws => {
           audio.length,
           'RMS:',
           Math.round(rms),
-          'max RMS in interval:',
-          Math.round(maxCallerRmsSinceLog),
           'sent to Gemini:',
           geminiReady
         );
-        maxCallerRmsSinceLog = 0;
       }
 
-      if (aiSpeaking || musicPlayback) {
+      if (aiSpeaking) {
         loudFrames = rms >= BARGE_IN_RMS ? loudFrames + 1 : 0;
         if (loudFrames >= BARGE_IN_FRAMES) {
-          console.warn(
-            call.callId,
-            'barge-in threshold reached; RMS:',
-            Math.round(rms),
-            'threshold:',
-            BARGE_IN_RMS,
-            'consecutive frames:',
-            loudFrames,
-            'music active:',
-            !!musicPlayback
-          );
           sendClear('caller speech detected');
           loudFrames = 0;
         }
@@ -940,7 +532,6 @@ wss.on('connection', ws => {
       case 'hangup':
         console.log(call.callId, 'PBX hangup received');
         call.closing = true;
-        stopMusic('call ended');
         closeGemini();
         if (ws.readyState === WebSocket.OPEN) ws.close();
         break;
@@ -954,7 +545,6 @@ wss.on('connection', ws => {
     call.closing = true;
     const durationMs = call.startedAt ? Date.now() - call.startedAt : 0;
     console.log(call.callId, 'PBX websocket closed', code, reason.toString(), 'duration ms:', durationMs);
-    stopMusic('call ended');
     closeGemini();
   });
 
