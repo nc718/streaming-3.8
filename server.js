@@ -252,54 +252,60 @@ wss.on('connection', ws => {
       throw new Error('חיפוש באינטרנט אינו מוגדר בשרת (חסרים GROQ_API_KEY או GROQ_API_KEYS).');
     }
 
+    const models = [GROQ_SEARCH_MODEL, 'openai/gpt-oss-20b', 'openai/gpt-oss-safeguard-20b']
+      .filter((model, index, list) => model && list.indexOf(model) === index);
     const failures = [];
-    for (let index = 0; index < keys.length; index++) {
-      let response;
-      let result;
-      try {
-        response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${keys[index]}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            model: GROQ_SEARCH_MODEL,
-            messages: [
-              {
-                role: 'system',
-                content: 'ענה בעברית. חפש באינטרנט מידע עדכני ורלוונטי לשאילתה. סכם את הממצאים בקצרה, הבחן בין עובדות לאי-ודאות, וכלול קישורים או שמות מקורות ככל שהם זמינים.'
-              },
-              { role: 'user', content: query }
-            ],
-            tools: [{ type: 'browser_search' }]
-          }),
-          signal: AbortSignal.timeout(30000)
-        });
-        result = await response.json().catch(() => null);
-      } catch (error) {
-        failures.push(`מפתח ${index + 1}: ${error.message}`);
-        continue;
-      }
-
-      if (response.ok) {
-        const content = result?.choices?.[0]?.message?.content;
-        if (typeof content !== 'string' || !content.trim()) {
-          failures.push(`מפתח ${index + 1}: Groq returned an empty search result`);
+    for (let keyIndex = 0; keyIndex < keys.length; keyIndex++) {
+      for (let modelIndex = 0; modelIndex < models.length; modelIndex++) {
+        const model = models[modelIndex];
+        let response;
+        let result;
+        try {
+          response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${keys[keyIndex]}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+              model,
+              messages: [
+                {
+                  role: 'system',
+                  content: 'ענה בעברית. חפש באינטרנט מידע עדכני ורלוונטי לשאילתה. סכם את הממצאים בקצרה, הבחן בין עובדות לאי-ודאות, וכלול קישורים או שמות מקורות ככל שהם זמינים.'
+                },
+                { role: 'user', content: query }
+              ],
+              tools: [{ type: 'browser_search' }]
+            }),
+            signal: AbortSignal.timeout(30000)
+          });
+          result = await response.json().catch(() => null);
+        } catch (error) {
+          failures.push(`מודל ${model}, מפתח ${keyIndex + 1}: ${error.message}`);
           continue;
         }
-        if (index > 0) console.log(call.callId, 'Groq search succeeded with fallback key', index + 1);
-        return content.trim().slice(0, 12000);
-      }
 
-      const detail = result?.error?.message || `Groq returned HTTP ${response.status}`;
-      failures.push(`מפתח ${index + 1}: ${detail}`);
-      if (index === keys.length - 1 || !shouldTryNextGroqKey(response.status, detail)) {
-        throw new Error(detail);
+        if (response.ok) {
+          const content = result?.choices?.[0]?.message?.content;
+          if (typeof content === 'string' && content.trim()) {
+            if (keyIndex > 0) console.log(call.callId, 'Groq search succeeded with fallback key', keyIndex + 1);
+            if (modelIndex > 0) console.log(call.callId, 'Groq search succeeded with fallback model', model);
+            return content.trim().slice(0, 12000);
+          }
+          failures.push(`מודל ${model}, מפתח ${keyIndex + 1}: Groq returned an empty search result`);
+          continue;
+        }
+
+        const detail = result?.error?.message || `Groq returned HTTP ${response.status}`;
+        failures.push(`מודל ${model}, מפתח ${keyIndex + 1}: ${detail}`);
+        if (!shouldTryNextGroqKey(response.status, detail) && modelIndex === models.length - 1) {
+          throw new Error(detail);
+        }
       }
     }
 
-    throw new Error(`כל מפתחות Groq שנבדקו נכשלו: ${failures.join('; ')}`);
+    throw new Error(`כל המודלים והמפתחות שנבדקו נכשלו: ${failures.join('; ')}`);
   };
 
   const handleGeminiToolCalls = async toolCall => {
