@@ -3,16 +3,14 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { Readable } from 'node:stream';
 import WebSocket, { WebSocketServer } from 'ws';
-import { Client, Quality, SearchType, Ytdl } from '@distube/ytdl-core';
 
 const require = createRequire(import.meta.url);
 const FFMPEG_PATH = process.env.FFMPEG_PATH || require('ffmpeg-static');
-const YOUTUBE = new Ytdl({
-  lang: 'he',
-  country: 'IL',
-  clients: [Client.VisionOS]
-});
+const MUSIC_SOURCE_BASE_URL = 'https://shir-bot.ze-kal.top';
+const MUSIC_SEARCH_INDEX_URL = new URL('/assets/data/search-index.json', MUSIC_SOURCE_BASE_URL);
+const MUSIC_SOURCE_REQUEST_TIMEOUT_MS = 15_000;
 const PORT = Number(process.env.PORT) || 3000;
 const GEMINI_API_KEY = String(process.env.GEMINI_API_KEY || '').trim();
 const STREAM_SECRET = String(process.env.STREAM_SECRET || '').trim();
@@ -21,6 +19,25 @@ const GEMINI_VOICE = String(process.env.GEMINI_VOICE || 'Sadaltager').trim();
 const SYSTEM_INSTRUCTION = String(process.env.SYSTEM_INSTRUCTION || 'אתה עוזר קולי בעברית לשיחות טלפון. דבר בעברית טבעית, ובצורה מכובדת, אם נדרש להאריך בתשובה אל תימנע מלעשות זאת.').trim();
 const GROQ_API_KEY = String(process.env.GROQ_API_KEY || '').trim();
 const GROQ_SEARCH_MODEL = String(process.env.GROQ_SEARCH_MODEL || 'openai/gpt-oss-120b').trim();
+
+function getGroqApiKeys() {
+  const keys = [];
+  const add = value => {
+    for (const key of String(value || '').split(',')) {
+      const trimmed = key.trim();
+      if (trimmed && !keys.includes(trimmed)) keys.push(trimmed);
+    }
+  };
+  add(process.env.GROQ_API_KEYS);
+  for (let i = 1; i <= 20; i++) add(process.env[`GROQ_API_KEY_${i}`]);
+  add(process.env.GROQ_API_KEY);
+  return keys;
+}
+
+function shouldTryNextGroqKey(status, detail) {
+  if ([401, 402, 403, 429, 500, 502, 503, 504].includes(status)) return true;
+  return /(?:credit|quota|rate.?limit|too many|insufficient|unauthori[zs]ed|invalid.*api.*key)/iu.test(detail);
+}
 const MUSIC_MAX_SECONDS = Math.max(60, Number(process.env.MUSIC_MAX_MIN) || 10) * 60;
 const BARGE_IN_RMS = Number(process.env.BARGE_IN_RMS) || 800;
 const BARGE_IN_FRAMES = Math.max(1, Number(process.env.BARGE_IN_FRAMES) || 3);
@@ -50,7 +67,7 @@ const SEARCH_TOOL = {
 const PLAY_MUSIC_TOOL = {
   functionDeclarations: [{
     name: 'play_music',
-    description: 'חפש שיר ב-YouTube והשמע אותו מיד למתקשר. הפעל רק כאשר המשתמש מבקש במפורש לנגן או להשמיע מוזיקה. שלח מילות מפתח קצרות ומדויקות, כולל שם השיר או האמן.',
+    description: 'חפש שיר בקטלוג המוזיקה המורשה של Shir Bot והשמע אותו מיד למתקשר. הפעל רק כאשר המשתמש מבקש במפורש לנגן או להשמיע מוזיקה. שלח מילות מפתח קצרות ומדויקות, כולל שם השיר או האמן.',
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -63,6 +80,109 @@ const PLAY_MUSIC_TOOL = {
     }
   }]
 };
+
+function getHtmlAttribute(tag, name) {
+  const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const match = tag.match(new RegExp(`\\b${escapedName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'iu'));
+  return match ? (match[1] ?? match[2] ?? match[3]) : '';
+}
+
+function decodeHtmlEntities(value) {
+  return value
+    .replace(/&amp;/giu, '&')
+    .replace(/&quot;/giu, '"')
+    .replace(/&#39;|&apos;/giu, '\'')
+    .replace(/&lt;/giu, '<')
+    .replace(/&gt;/giu, '>');
+}
+
+function getMusicDownloadUrl(html, songUrl) {
+  for (const header of html.matchAll(/<header\b[^>]*>/giu)) {
+    const tag = header[0];
+    if (getHtmlAttribute(tag, 'class').split(/\s+/u).includes('song-hero')) {
+      const driveId = getHtmlAttribute(tag, 'data-drive-id');
+      if (driveId) {
+        return `https://drive.google.com/uc?export=download&id=${encodeURIComponent(driveId)}`;
+      }
+    }
+  }
+
+  for (const anchor of html.matchAll(/<a\b[^>]*>[\s\S]*?<\/a\s*>/giu)) {
+    const tag = anchor[0].match(/^<a\b[^>]*>/iu)?.[0] || '';
+    const href = decodeHtmlEntities(getHtmlAttribute(tag, 'href'));
+    if (!href) continue;
+
+    const label = anchor[0].slice(tag.length).replace(/<[^>]*>/gu, '').toLowerCase();
+    if (!label.includes('הורד') && !label.includes('download') && !/\.mp3(?:$|[?#])/iu.test(href)) continue;
+
+    const url = new URL(href, songUrl);
+    if (
+      url.protocol === 'https:'
+      && (url.hostname === new URL(MUSIC_SOURCE_BASE_URL).hostname || url.hostname === 'drive.google.com')
+    ) {
+      return url.href;
+    }
+  }
+
+  return null;
+}
+
+async function fetchMusicResponse(url, signal) {
+  const timeoutController = new AbortController();
+  const timeout = setTimeout(
+    () => timeoutController.abort(new Error('Music source request timed out')),
+    MUSIC_SOURCE_REQUEST_TIMEOUT_MS
+  );
+  let response;
+  try {
+    response = await fetch(url, {
+      signal: AbortSignal.any([signal, timeoutController.signal])
+    });
+  } finally {
+    clearTimeout(timeout);
+  }
+  if (!response.ok) {
+    throw new Error(`Music source returned HTTP ${response.status}`);
+  }
+  return response;
+}
+
+async function findMusicTracks(query, signal) {
+  const response = await fetchMusicResponse(MUSIC_SEARCH_INDEX_URL, signal);
+  const index = await response.json();
+  if (!Array.isArray(index?.artists) || !Array.isArray(index?.songs)) {
+    throw new Error('Music source returned an invalid search index');
+  }
+
+  const artistNames = index.artists.map(artist => Array.isArray(artist) ? String(artist[0] || '') : '');
+  const normalizedQuery = query.toLocaleLowerCase();
+  const queryTerms = normalizedQuery.split(/\s+/u).filter(Boolean);
+  const seenIds = new Set();
+  const tracks = [];
+
+  for (const entry of index.songs) {
+    if (!Array.isArray(entry) || entry.length < 5 || !entry[4]) continue;
+    const [rawId, rawTitle, , artistIndex] = entry;
+    const id = String(rawId ?? '');
+    const title = String(rawTitle ?? '');
+    if (!/^[\w-]+$/u.test(id) || !title) continue;
+
+    const artist = artistNames[artistIndex] || 'Unknown';
+    const searchableText = `${title} ${artist}`.toLocaleLowerCase();
+    if (
+      seenIds.has(id)
+      || !queryTerms.every(term => searchableText.includes(term))
+    ) {
+      continue;
+    }
+
+    seenIds.add(id);
+    tracks.push({ id, title, artist });
+    if (tracks.length === 5) break;
+  }
+
+  return tracks;
+}
 
 function pcm8kTo16k(buffer) {
   if (!buffer.length) return Buffer.alloc(0);
@@ -104,7 +224,8 @@ app.get('/', (_req, res) => res.type('text/plain').send('ok'));
 app.get('/health', (_req, res) => res.status(200).json({
   ok: true,
   geminiConfigured: !!GEMINI_API_KEY,
-  webSearchConfigured: !!GROQ_API_KEY,
+  webSearchConfigured: getGroqApiKeys().length > 0,
+  groqApiKeyCount: getGroqApiKeys().length,
   musicPlaybackConfigured: MUSIC_PLAYBACK_ENABLED
 }));
 
@@ -170,7 +291,7 @@ wss.on('connection', ws => {
       call.callId,
       'music playback ended:',
       result.status || result.error || 'unknown',
-      'YouTube source bytes:',
+      'music source bytes:',
       playback.sourceBytes || 0,
       'decoded PCM bytes:',
       playback.decodedBytes || 0,
@@ -351,36 +472,37 @@ wss.on('connection', ws => {
         'required consecutive frames:',
         BARGE_IN_FRAMES
       );
-      let songs = await YOUTUBE.search(searchQuery, {
-        type: SearchType.Song,
-        music: true,
-        limit: 5,
-        signal: controller.signal
-      });
+      const tracks = await findMusicTracks(searchQuery, controller.signal);
       if (playback.finished) return playbackResult;
 
-      let song = songs.find(item =>
-        item.id && !item.isLive && !item.isUpcoming
-        && (!item.lengthSeconds || item.lengthSeconds <= MUSIC_MAX_SECONDS)
-      );
-      if (!song) {
-        songs = await YOUTUBE.search(searchQuery, {
-          type: SearchType.Video,
-          limit: 5,
-          signal: controller.signal
-        });
+      let selectedTrack = null;
+      for (const track of tracks) {
+        const songUrl = new URL(`/song/${encodeURIComponent(track.id)}/`, MUSIC_SOURCE_BASE_URL);
+        const songPage = await fetchMusicResponse(songUrl, controller.signal);
+        const downloadUrl = getMusicDownloadUrl(await songPage.text(), songUrl);
         if (playback.finished) return playbackResult;
-        song = songs.find(item =>
-          item.id && !item.isLive && !item.isUpcoming
-          && (!item.lengthSeconds || item.lengthSeconds <= MUSIC_MAX_SECONDS)
-        );
+        if (downloadUrl) {
+          selectedTrack = { ...track, downloadUrl };
+          break;
+        }
+        console.warn(call.callId, 'music catalog entry has no downloadable audio:', track.id);
       }
-      if (!song) {
-        throw new Error('לא נמצאה ב-YouTube תוצאת שיר זמינה שמתאימה לבקשה.');
+      if (!selectedTrack) {
+        throw new Error('לא נמצא בקטלוג שיר זמין שמתאים לבקשה.');
       }
 
-      const title = [song.title, song.author?.name].filter(Boolean).join(' - ').slice(0, 200);
+      const title = [selectedTrack.title, selectedTrack.artist].filter(Boolean).join(' - ').slice(0, 200);
       playback.title = title || 'השיר שביקשת';
+      const sourceResponse = await fetchMusicResponse(selectedTrack.downloadUrl, controller.signal);
+      if (playback.finished) return playbackResult;
+      const contentType = sourceResponse.headers.get('content-type') || '';
+      if (/^(?:text\/html|application\/json)\b/iu.test(contentType)) {
+        throw new Error(`Music source returned an unsupported content type: ${contentType}`);
+      }
+      if (!sourceResponse.body) {
+        throw new Error('Music source returned an empty response');
+      }
+
       const child = spawn(FFMPEG_PATH, [
         '-nostdin', '-hide_banner', '-loglevel', 'error',
         '-i', 'pipe:0', '-vn', '-t', String(MUSIC_MAX_SECONDS),
@@ -459,28 +581,16 @@ wss.on('connection', ws => {
         }
       });
 
-      playback.source = YOUTUBE.download(song.url, {
-        quality: Quality.HighestAudio,
-        filter: { hasAudio: true, hasVideo: false },
-        signal: controller.signal,
-        highWaterMark: 1024 * 1024
-      });
+      playback.source = Readable.fromWeb(sourceResponse.body);
       playback.source.on('error', error => {
         if (playback.finished) return;
-        const attempts = Array.isArray(error.attempts)
-          ? error.attempts.map(({ client, step, code, reason }) =>
-            `${client}/${step}: ${code} (${reason})`
-          ).join('; ')
-          : '';
         console.error(
           call.callId,
-          'YouTube audio stream failed after bytes:',
+          'music source stream failed after bytes:',
           playback.sourceBytes,
           'code:',
           error.code || 'unknown',
           error.message,
-          'attempts:',
-          attempts || 'not provided',
           'cause:',
           error.cause?.message || 'not provided'
         );
@@ -493,17 +603,17 @@ wss.on('connection', ws => {
       playback.source.on('data', chunk => {
         playback.sourceBytes += chunk.length;
         if (playback.sourceBytes === chunk.length) {
-          console.log(call.callId, 'first YouTube audio data received:', chunk.length, 'bytes');
+          console.log(call.callId, 'first music source audio data received:', chunk.length, 'bytes');
         }
       });
       playback.source.on('end', () => {
-        console.log(call.callId, 'YouTube audio stream ended; bytes:', playback.sourceBytes);
+        console.log(call.callId, 'music source stream ended; bytes:', playback.sourceBytes);
       });
       playback.source.pipe(child.stdin);
-      console.log(call.callId, 'selected YouTube track; audio stream requested:', title);
+      console.log(call.callId, 'selected catalog track; audio stream requested:', title);
     } catch (error) {
       if (!playback.finished) {
-        console.error(call.callId, 'YouTube music playback failed:', error.message);
+        console.error(call.callId, 'catalog music playback failed:', error.message);
         finishMusicPlayback(playback, { error: 'חיפוש השיר או הכנת ההשמעה נכשלו.' }, {
           clearAudio: playback.started,
           terminate: true
@@ -525,41 +635,59 @@ wss.on('connection', ws => {
   };
 
   const searchWebWithGroq = async query => {
-    if (!GROQ_API_KEY) {
-      throw new Error('חיפוש באינטרנט אינו מוגדר בשרת (חסר GROQ_API_KEY).');
+    const keys = getGroqApiKeys();
+    if (!keys.length) {
+      throw new Error('חיפוש באינטרנט אינו מוגדר בשרת (חסרים GROQ_API_KEY או GROQ_API_KEYS).');
     }
 
-    const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${GROQ_API_KEY}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        model: GROQ_SEARCH_MODEL,
-        messages: [
-          {
-            role: 'system',
-            content: 'ענה בעברית. חפש באינטרנט מידע עדכני ורלוונטי לשאילתה. סכם את הממצאים בקצרה, הבחן בין עובדות לאי-ודאות, וכלול קישורים או שמות מקורות ככל שהם זמינים.'
+    const failures = [];
+    for (let index = 0; index < keys.length; index++) {
+      let response;
+      let result;
+      try {
+        response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${keys[index]}`,
+            'Content-Type': 'application/json'
           },
-          { role: 'user', content: query }
-        ],
-        tools: [{ type: 'browser_search' }]
-      }),
-      signal: AbortSignal.timeout(30000)
-    });
+          body: JSON.stringify({
+            model: GROQ_SEARCH_MODEL,
+            messages: [
+              {
+                role: 'system',
+                content: 'ענה בעברית. חפש באינטרנט מידע עדכני ורלוונטי לשאילתה. סכם את הממצאים בקצרה, הבחן בין עובדות לאי-ודאות, וכלול קישורים או שמות מקורות ככל שהם זמינים.'
+              },
+              { role: 'user', content: query }
+            ],
+            tools: [{ type: 'browser_search' }]
+          }),
+          signal: AbortSignal.timeout(30000)
+        });
+        result = await response.json().catch(() => null);
+      } catch (error) {
+        failures.push(`מפתח ${index + 1}: ${error.message}`);
+        continue;
+      }
 
-    const result = await response.json().catch(() => null);
-    if (!response.ok) {
+      if (response.ok) {
+        const content = result?.choices?.[0]?.message?.content;
+        if (typeof content !== 'string' || !content.trim()) {
+          failures.push(`מפתח ${index + 1}: Groq returned an empty search result`);
+          continue;
+        }
+        if (index > 0) console.log(call.callId, 'Groq search succeeded with fallback key', index + 1);
+        return content.trim().slice(0, 12000);
+      }
+
       const detail = result?.error?.message || `Groq returned HTTP ${response.status}`;
-      throw new Error(detail);
+      failures.push(`מפתח ${index + 1}: ${detail}`);
+      if (index === keys.length - 1 || !shouldTryNextGroqKey(response.status, detail)) {
+        throw new Error(detail);
+      }
     }
 
-    const content = result?.choices?.[0]?.message?.content;
-    if (typeof content !== 'string' || !content.trim()) {
-      throw new Error('Groq returned an empty search result.');
-    }
-    return content.trim().slice(0, 12000);
+    throw new Error(`כל מפתחות Groq שנבדקו נכשלו: ${failures.join('; ')}`);
   };
 
   const handleGeminiToolCalls = async toolCall => {
@@ -629,7 +757,7 @@ wss.on('connection', ws => {
           },
           systemInstruction: {
             parts: [{
-              text: `${SYSTEM_INSTRUCTION}\n\nכאשר המשתמש מבקש חיפוש באינטרנט או מידע עדכני, השתמש בכלי search_web במקום להמציא תשובה. לאחר קבלת התוצאות, נסח למשתמש תשובה קולית טבעית בעברית. אם החיפוש נכשל, הסבר זאת בקצרה ואל תציג תוצאות שלא התקבלו.${MUSIC_PLAYBACK_ENABLED ? '\n\nכאשר המשתמש מבקש במפורש לנגן שיר או מוזיקה, השתמש בכלי play_music. השרת יחפש ב-YouTube ותשמיע את התוצאה המתאימה הראשונה ישירות לטלפון. אל תדבר מעל המוזיקה; לאחר סיום ההשמעה ציין בקצרה את שם השיר והאמן כפי שחזרו בתוצאות. אם המתקשר מתחיל לדבר, ההשמעה נעצרת והשיחה ממשיכה. אם לא נמצאה תוצאה זמינה שמתאימה לבקשה, הסבר זאת בקצרה.' : ''}`
+              text: `${SYSTEM_INSTRUCTION}\n\nכאשר המשתמש מבקש חיפוש באינטרנט או מידע עדכני, השתמש בכלי search_web במקום להמציא תשובה. לאחר קבלת התוצאות, נסח למשתמש תשובה קולית טבעית בעברית. אם החיפוש נכשל, הסבר זאת בקצרה ואל תציג תוצאות שלא התקבלו.${MUSIC_PLAYBACK_ENABLED ? '\n\nכאשר המשתמש מבקש במפורש לנגן שיר או מוזיקה, השתמש בכלי play_music. השרת יחפש בקטלוג המוזיקה המורשה של Shir Bot וישמיע את התוצאה המתאימה הראשונה ישירות לטלפון. אל תדבר מעל המוזיקה; לאחר סיום ההשמעה ציין בקצרה את שם השיר והאמן כפי שחזרו בתוצאות. אם המתקשר מתחיל לדבר, ההשמעה נעצרת והשיחה ממשיכה. אם לא נמצאה תוצאה זמינה שמתאימה לבקשה, הסבר זאת בקצרה.' : ''}`
             }]
           },
           tools: [SEARCH_TOOL, ...(MUSIC_PLAYBACK_ENABLED ? [PLAY_MUSIC_TOOL] : [])]
